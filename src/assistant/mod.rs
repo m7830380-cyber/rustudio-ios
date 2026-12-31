@@ -1048,6 +1048,7 @@ impl Assistant {
                     ProviderKey::Antigravity,
                     byok::antigravity_preset_models(),
                 );
+                self.refresh_provider_models(&ProviderKey::Antigravity, true);
                 self.settings_open = false;
             }
             Err(err) => {
@@ -1069,7 +1070,19 @@ impl Assistant {
                 match res {
                     Ok(list) => {
                         self.models_error.remove(&key);
-                        if self.byok.model_for_key(&key).is_empty() {
+                        let cur_model = self.byok.model_for_key(&key).to_string();
+                        let is_legacy_agy = matches!(key, ProviderKey::Antigravity)
+                            && matches!(
+                                cur_model.as_str(),
+                                "gemini-2.5-pro"
+                                    | "gemini-2.5-flash"
+                                    | "gemini-3-pro-preview"
+                                    | "gemini-3-flash-preview"
+                                    | "claude-opus-4-6"
+                                    | "claude-sonnet-4-6"
+                            )
+                            && !list.iter().any(|m| m.id == cur_model);
+                        if cur_model.is_empty() || is_legacy_agy {
                             if let Some(first) = list.first() {
                                 self.byok.set_model_for_key(&key, first.id.clone());
                                 self.byok.save();

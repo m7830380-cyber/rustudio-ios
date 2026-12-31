@@ -20,7 +20,8 @@ pub const LOWER_INFERENCE_REFERRAL_URL: &str = "https://lowerinference.com/r/gse
 pub const LOWER_INFERENCE_BASE_URL: &str = "https://api.lowerinference.com/v1";
 
 pub const ANTIGRAVITY_DEFAULT_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
-pub const ANTIGRAVITY_DEFAULT_MODEL: &str = "gemini-2.5-pro";
+pub const ANTIGRAVITY_DEFAULT_MODEL: &str = "gemini-4-neon";
+pub const ANTIGRAVITY_USER_AGENT: &str = "antigravity/2.42.0 (ios; arm64)";
 pub const ANTIGRAVITY_DEFAULT_CLIENT_ID: &str =
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 pub const ANTIGRAVITY_REDIRECT_URI: &str = "http://localhost:51121/oauth-callback";
@@ -920,7 +921,7 @@ fn prepare_request(
                     ("Authorization".into(), format!("Bearer {access_token}")),
                     ("Content-Type".into(), "application/json".into()),
                     ("Accept".into(), "text/event-stream".into()),
-                    ("User-Agent".into(), "GeminiCLI/0.1.0 (ios; arm64)".into()),
+                    ("User-Agent".into(), ANTIGRAVITY_USER_AGENT.into()),
                 ],
                 body: serde_json::to_vec(&envelope).map_err(|e| e.to_string())?,
                 model_name: model,
@@ -3049,7 +3050,14 @@ pub fn parse_models_response(
     let v: J = serde_json::from_str(body)
         .map_err(|e| format!("Invalid {} models response: {e}", provider.label()))?;
     match provider {
-        AssistantProvider::Antigravity => Ok(antigravity_preset_models()),
+        AssistantProvider::Antigravity => {
+            let parsed = parse_antigravity_models_json(&v);
+            if parsed.is_empty() {
+                Ok(antigravity_preset_models())
+            } else {
+                Ok(parsed)
+            }
+        }
         AssistantProvider::Roblox => Ok(Vec::new()),
         AssistantProvider::Anthropic => {
             let arr = v
@@ -3198,7 +3206,7 @@ pub fn fetch_models_native(
     key: &ProviderKey,
 ) -> Result<Vec<ModelOption>, String> {
     if matches!(key, ProviderKey::Antigravity) {
-        return Ok(antigravity_preset_models());
+        return fetch_antigravity_models_native(cfg);
     }
     let label = cfg.provider_label(key);
     let (url, headers, is_official_openai) = prepare_models_request(cfg, key)?;
@@ -3292,36 +3300,205 @@ pub async fn fetch_models_web(
 pub fn antigravity_preset_models() -> Vec<ModelOption> {
     vec![
         ModelOption {
-            id: "gemini-2.5-pro".into(),
-            display_name: "Gemini 2.5 Pro".into(),
-            context_window: Some(1_048_576),
+            id: "gemini-4-neon".into(),
+            display_name: "Gemini Neon".into(),
+            context_window: Some(524_288),
         },
         ModelOption {
-            id: "gemini-2.5-flash".into(),
-            display_name: "Gemini 2.5 Flash".into(),
-            context_window: Some(1_048_576),
+            id: "gemini-helium".into(),
+            display_name: "Gemini Helium".into(),
+            context_window: Some(524_288),
         },
         ModelOption {
-            id: "gemini-3-pro-preview".into(),
-            display_name: "Gemini 3 Pro Preview".into(),
-            context_window: Some(1_048_576),
+            id: "gemini-4-carbon".into(),
+            display_name: "Gemini Carbon".into(),
+            context_window: Some(524_288),
         },
         ModelOption {
-            id: "gemini-3-flash-preview".into(),
-            display_name: "Gemini 3 Flash Preview".into(),
-            context_window: Some(1_048_576),
+            id: "gemini-4-hydrogen".into(),
+            display_name: "Gemini Hydrogen".into(),
+            context_window: Some(524_288),
         },
         ModelOption {
-            id: "claude-sonnet-4-6".into(),
-            display_name: "Claude Sonnet 4.6".into(),
+            id: "claude-opus-5-5".into(),
+            display_name: "Claude Opus 5.5".into(),
             context_window: Some(200_000),
         },
         ModelOption {
-            id: "claude-opus-4-6".into(),
-            display_name: "Claude Opus 4.6".into(),
+            id: "claude-sonnet-5-5".into(),
+            display_name: "Claude Sonnet 5.5".into(),
             context_window: Some(200_000),
+        },
+        ModelOption {
+            id: "gemini-4-argon".into(),
+            display_name: "Gemini Argon".into(),
+            context_window: Some(524_288),
         },
     ]
+}
+
+fn should_skip_antigravity_model(id: &str, info: &J) -> bool {
+    if info.get("disabled").and_then(|b| b.as_bool()).unwrap_or(false)
+        || info.get("isInternal").and_then(|b| b.as_bool()).unwrap_or(false)
+    {
+        return true;
+    }
+    let lc = id.to_ascii_lowercase();
+    const SKIP: &[&str] = &[
+        "tab_",
+        "embedding",
+        "imagen",
+        "veo",
+        "tts",
+        "whisper",
+        "moderation",
+        "image-gen",
+    ];
+    SKIP.iter().any(|k| lc.contains(k))
+}
+
+fn antigravity_model_rank(id: &str) -> u8 {
+    let lc = id.to_ascii_lowercase();
+    if lc.contains("neon") {
+        0
+    } else if lc.contains("helium") {
+        1
+    } else if lc.contains("carbon") {
+        2
+    } else if lc.contains("hydrogen") {
+        3
+    } else if lc.contains("opus") {
+        4
+    } else if lc.contains("sonnet") {
+        5
+    } else if lc.contains("argon") {
+        6
+    } else if lc.contains("gemini") {
+        7
+    } else {
+        8
+    }
+}
+
+fn parse_antigravity_models_json(v: &J) -> Vec<ModelOption> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(map) = v.get("models").and_then(|m| m.as_object()) {
+        for (raw_id, info) in map {
+            let id = raw_id.strip_prefix("models/").unwrap_or(raw_id).trim();
+            if id.is_empty() || should_skip_antigravity_model(id, info) || !seen.insert(id.to_string()) {
+                continue;
+            }
+            let display_name = info
+                .get("displayName")
+                .or_else(|| info.get("display_name"))
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_string();
+            let context_window = info
+                .get("maxTokens")
+                .or_else(|| info.get("inputTokenLimit"))
+                .or_else(|| info.get("contextWindow"))
+                .and_then(|n| n.as_u64());
+            out.push(ModelOption {
+                id: id.to_string(),
+                display_name,
+                context_window,
+            });
+        }
+    } else if let Some(arr) = v.get("models").and_then(|m| m.as_array()) {
+        for info in arr {
+            let raw_id = info
+                .get("name")
+                .or_else(|| info.get("id"))
+                .or_else(|| info.get("model"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let id = raw_id.strip_prefix("models/").unwrap_or(raw_id).trim();
+            if id.is_empty() || should_skip_antigravity_model(id, info) || !seen.insert(id.to_string()) {
+                continue;
+            }
+            let display_name = info
+                .get("displayName")
+                .or_else(|| info.get("display_name"))
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_string();
+            let context_window = info
+                .get("maxTokens")
+                .or_else(|| info.get("inputTokenLimit"))
+                .or_else(|| info.get("contextWindow"))
+                .and_then(|n| n.as_u64());
+            out.push(ModelOption {
+                id: id.to_string(),
+                display_name,
+                context_window,
+            });
+        }
+    }
+
+    out.sort_by(|a, b| {
+        antigravity_model_rank(&a.id)
+            .cmp(&antigravity_model_rank(&b.id))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_antigravity_models_native(cfg: &ByokConfig) -> Result<Vec<ModelOption>, String> {
+    let mut working_cfg = cfg.clone();
+    if let Ok(true) = ensure_antigravity_ready_native(&mut working_cfg) {
+        working_cfg.save();
+    }
+    let access_token = working_cfg.antigravity_access_token.trim();
+    if access_token.is_empty() {
+        return Ok(antigravity_preset_models());
+    }
+
+    let endpoint = working_cfg.effective_antigravity_endpoint();
+    let url = format!(
+        "{}/v1internal:fetchAvailableModels",
+        endpoint.trim_end_matches('/')
+    );
+    let mut payload = json!({});
+    let project = working_cfg.antigravity_project_id.trim();
+    if !project.is_empty() {
+        payload["project"] = J::String(project.to_string());
+    }
+    let body_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+
+    if let Ok(resp) = agent
+        .post(&url)
+        .header("Authorization", &format!("Bearer {access_token}"))
+        .header("Content-Type", "application/json")
+        .header("User-Agent", ANTIGRAVITY_USER_AGENT)
+        .send(body_bytes.as_slice())
+    {
+        if (200..300).contains(&resp.status().as_u16()) {
+            if let Ok(text) = resp.into_body().read_to_string() {
+                if let Ok(v) = serde_json::from_str::<J>(&text) {
+                    let parsed = parse_antigravity_models_json(&v);
+                    if !parsed.is_empty() {
+                        return Ok(parsed);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(antigravity_preset_models())
 }
 
 fn base64url_encode(input: &[u8]) -> String {
@@ -3553,7 +3730,7 @@ fn load_code_assist_project_native(
         .post(&url)
         .header("Authorization", &format!("Bearer {access_token}"))
         .header("Content-Type", "application/json")
-        .header("User-Agent", "GeminiCLI/0.1.0 (ios; arm64)")
+        .header("User-Agent", ANTIGRAVITY_USER_AGENT)
         .send(serde_json::to_vec(&payload).ok()?.as_slice())
         .ok()?;
     if !(200..300).contains(&resp.status().as_u16()) {
@@ -3591,7 +3768,7 @@ fn load_code_assist_project_native(
         .post(&onboard_url)
         .header("Authorization", &format!("Bearer {access_token}"))
         .header("Content-Type", "application/json")
-        .header("User-Agent", "GeminiCLI/0.1.0 (ios; arm64)")
+        .header("User-Agent", ANTIGRAVITY_USER_AGENT)
         .send(serde_json::to_vec(&onboard_payload).ok()?.as_slice())
         .ok()?;
     if !(200..300).contains(&ob_resp.status().as_u16()) {
