@@ -19,9 +19,18 @@ use rustudio_account::assistant::{
 pub const LOWER_INFERENCE_REFERRAL_URL: &str = "https://lowerinference.com/r/gse3zysh";
 pub const LOWER_INFERENCE_BASE_URL: &str = "https://api.lowerinference.com/v1";
 
-pub const ANTIGRAVITY_DEFAULT_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
+pub const ANTIGRAVITY_DEFAULT_ENDPOINT: &str = "https://daily-cloudcode-pa.sandbox.googleapis.com";
+pub const ANTIGRAVITY_LEGACY_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
+pub const ANTIGRAVITY_FALLBACK_ENDPOINTS: &[&str] = &[
+    "https://daily-cloudcode-pa.sandbox.googleapis.com",
+    "https://daily-cloudcode-pa.googleapis.com",
+    "https://cloudcode-pa.googleapis.com",
+];
 pub const ANTIGRAVITY_DEFAULT_MODEL: &str = "gemini-4-neon";
 pub const ANTIGRAVITY_USER_AGENT: &str = "antigravity/2.42.0 (ios; arm64)";
+pub const ANTIGRAVITY_API_CLIENT: &str = "gl-node/22.17.0";
+pub const ANTIGRAVITY_CLIENT_METADATA: &str =
+    r#"{"ideType":"ANTIGRAVITY","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}"#;
 pub const ANTIGRAVITY_DEFAULT_PROXY: &str = "http://7Hd1sc:4w4D8z@181.177.103.130:9711";
 pub const ANTIGRAVITY_DEFAULT_CLIENT_ID: &str =
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
@@ -459,7 +468,7 @@ impl ByokConfig {
 
     pub fn effective_antigravity_endpoint(&self) -> String {
         let trimmed = self.antigravity_endpoint.trim().trim_end_matches('/');
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(ANTIGRAVITY_LEGACY_ENDPOINT) {
             ANTIGRAVITY_DEFAULT_ENDPOINT.to_string()
         } else {
             trimmed.to_string()
@@ -944,6 +953,9 @@ fn prepare_request(
             let mut envelope = json!({
                 "model": model,
                 "request": inner,
+                "requestType": "agent",
+                "userAgent": "antigravity",
+                "requestId": format!("agent-{}", now_unix_ms()),
             });
             let project = cfg.antigravity_project_id.trim();
             if !project.is_empty() {
@@ -958,6 +970,8 @@ fn prepare_request(
                     ("Content-Type".into(), "application/json".into()),
                     ("Accept".into(), "text/event-stream".into()),
                     ("User-Agent".into(), ANTIGRAVITY_USER_AGENT.into()),
+                    ("X-Goog-Api-Client".into(), ANTIGRAVITY_API_CLIENT.into()),
+                    ("Client-Metadata".into(), ANTIGRAVITY_CLIENT_METADATA.into()),
                 ],
                 body: serde_json::to_vec(&envelope).map_err(|e| e.to_string())?,
                 model_name: model,
@@ -2821,11 +2835,15 @@ where
 
     const TRANSIENT_BACKOFF_MS: [u64; 2] = [600, 1500];
     let mut attempt = 0usize;
+    let mut active_url = url.clone();
+    let mut fallback_idx = ANTIGRAVITY_FALLBACK_ENDPOINTS
+        .iter()
+        .position(|ep| active_url.starts_with(ep));
     let resp = loop {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let mut req = agent.post(&url);
+        let mut req = agent.post(&active_url);
         for (k, v) in &headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -2838,6 +2856,18 @@ where
             break resp;
         }
         let err_body = resp.into_body().read_to_string().unwrap_or_default();
+        if working_cfg.provider == AssistantProvider::Antigravity
+            && matches!(status, 429 | 503 | 529)
+        {
+            if let Some(idx) = fallback_idx {
+                if let Some(next_ep) = ANTIGRAVITY_FALLBACK_ENDPOINTS.get(idx + 1) {
+                    let prev_ep = ANTIGRAVITY_FALLBACK_ENDPOINTS[idx];
+                    active_url = active_url.replacen(prev_ep, next_ep, 1);
+                    fallback_idx = Some(idx + 1);
+                    continue;
+                }
+            }
+        }
         if matches!(status, 503 | 529) && attempt < TRANSIENT_BACKOFF_MS.len() {
             let delay_ms = TRANSIENT_BACKOFF_MS[attempt];
             attempt += 1;
@@ -3501,11 +3531,7 @@ fn fetch_antigravity_models_native(cfg: &ByokConfig) -> Result<Vec<ModelOption>,
         return Ok(antigravity_preset_models());
     }
 
-    let endpoint = working_cfg.effective_antigravity_endpoint();
-    let url = format!(
-        "{}/v1internal:fetchAvailableModels",
-        endpoint.trim_end_matches('/')
-    );
+    let primary_endpoint = working_cfg.effective_antigravity_endpoint();
     let mut payload = json!({});
     let project = working_cfg.antigravity_project_id.trim();
     if !project.is_empty() {
@@ -3517,19 +3543,39 @@ fn fetch_antigravity_models_native(cfg: &ByokConfig) -> Result<Vec<ModelOption>,
         return Ok(antigravity_preset_models());
     };
 
-    if let Ok(resp) = agent
-        .post(&url)
-        .header("Authorization", &format!("Bearer {access_token}"))
-        .header("Content-Type", "application/json")
-        .header("User-Agent", ANTIGRAVITY_USER_AGENT)
-        .send(body_bytes.as_slice())
+    let mut endpoints = vec![primary_endpoint.clone()];
+    if ANTIGRAVITY_FALLBACK_ENDPOINTS
+        .iter()
+        .any(|ep| ep.eq_ignore_ascii_case(&primary_endpoint))
     {
-        if (200..300).contains(&resp.status().as_u16()) {
-            if let Ok(text) = resp.into_body().read_to_string() {
-                if let Ok(v) = serde_json::from_str::<J>(&text) {
-                    let parsed = parse_antigravity_models_json(&v);
-                    if !parsed.is_empty() {
-                        return Ok(parsed);
+        for ep in ANTIGRAVITY_FALLBACK_ENDPOINTS {
+            if !ep.eq_ignore_ascii_case(&primary_endpoint) {
+                endpoints.push((*ep).to_string());
+            }
+        }
+    }
+
+    for endpoint in endpoints {
+        let url = format!(
+            "{}/v1internal:fetchAvailableModels",
+            endpoint.trim_end_matches('/')
+        );
+        if let Ok(resp) = agent
+            .post(&url)
+            .header("Authorization", &format!("Bearer {access_token}"))
+            .header("Content-Type", "application/json")
+            .header("User-Agent", ANTIGRAVITY_USER_AGENT)
+            .header("X-Goog-Api-Client", ANTIGRAVITY_API_CLIENT)
+            .header("Client-Metadata", ANTIGRAVITY_CLIENT_METADATA)
+            .send(body_bytes.as_slice())
+        {
+            if (200..300).contains(&resp.status().as_u16()) {
+                if let Ok(text) = resp.into_body().read_to_string() {
+                    if let Ok(v) = serde_json::from_str::<J>(&text) {
+                        let parsed = parse_antigravity_models_json(&v);
+                        if !parsed.is_empty() {
+                            return Ok(parsed);
+                        }
                     }
                 }
             }
@@ -3757,7 +3803,7 @@ fn load_code_assist_project_native(
     let agent = build_antigravity_agent(cfg, 20).ok()?;
     let mut payload = json!({
         "metadata": {
-            "ideType": "IDE_UNSPECIFIED",
+            "ideType": "ANTIGRAVITY",
             "platform": "PLATFORM_UNSPECIFIED",
             "pluginType": "GEMINI"
         }
@@ -3771,6 +3817,8 @@ fn load_code_assist_project_native(
         .header("Authorization", &format!("Bearer {access_token}"))
         .header("Content-Type", "application/json")
         .header("User-Agent", ANTIGRAVITY_USER_AGENT)
+        .header("X-Goog-Api-Client", ANTIGRAVITY_API_CLIENT)
+        .header("Client-Metadata", ANTIGRAVITY_CLIENT_METADATA)
         .send(serde_json::to_vec(&payload).ok()?.as_slice())
         .ok()?;
     if !(200..300).contains(&resp.status().as_u16()) {
@@ -3799,7 +3847,7 @@ fn load_code_assist_project_native(
     let onboard_payload = json!({
         "tierId": tier_id,
         "metadata": {
-            "ideType": "IDE_UNSPECIFIED",
+            "ideType": "ANTIGRAVITY",
             "platform": "PLATFORM_UNSPECIFIED",
             "pluginType": "GEMINI"
         }
@@ -3809,6 +3857,8 @@ fn load_code_assist_project_native(
         .header("Authorization", &format!("Bearer {access_token}"))
         .header("Content-Type", "application/json")
         .header("User-Agent", ANTIGRAVITY_USER_AGENT)
+        .header("X-Goog-Api-Client", ANTIGRAVITY_API_CLIENT)
+        .header("Client-Metadata", ANTIGRAVITY_CLIENT_METADATA)
         .send(serde_json::to_vec(&onboard_payload).ok()?.as_slice())
         .ok()?;
     if !(200..300).contains(&ob_resp.status().as_u16()) {
