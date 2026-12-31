@@ -2025,7 +2025,7 @@ impl Editor {
                             &mut self.assistant.byok.antigravity_proxy_enabled,
                             RichText::new("Use HTTP proxy (bypass region 400)")
                                 .size(10.5)
-                                .color(text_primary()),
+                                .color(text_bright()),
                         )
                         .changed()
                     {
