@@ -732,6 +732,10 @@ pub struct Assistant {
     pub antigravity_auth_status: Option<String>,
     pub antigravity_advanced_open: bool,
     antigravity_auth_rx: Option<Receiver<Result<byok::AntigravityAuthResult, String>>>,
+    pub antigravity_quota: Option<byok::AntigravityQuotaSummary>,
+    pub antigravity_quota_loading: bool,
+    last_antigravity_quota_fetch: Option<Instant>,
+    antigravity_quota_rx: Option<Receiver<Result<byok::AntigravityQuotaSummary, String>>>,
 }
 
 impl Default for Assistant {
@@ -793,6 +797,10 @@ impl Default for Assistant {
             antigravity_auth_status: None,
             antigravity_advanced_open: false,
             antigravity_auth_rx: None,
+            antigravity_quota: None,
+            antigravity_quota_loading: false,
+            last_antigravity_quota_fetch: None,
+            antigravity_quota_rx: None,
         }
     }
 }
@@ -860,6 +868,7 @@ impl Assistant {
     }
 
     pub fn refresh_quota(&mut self) {
+        self.refresh_antigravity_quota(true);
         if self
             .last_quota_fetch
             .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
@@ -869,6 +878,67 @@ impl Assistant {
         if let Some(w) = &self.worker {
             self.last_quota_fetch = Some(Instant::now());
             let _ = w.tx.send(WorkerCmd::FetchQuota);
+        }
+    }
+
+    pub fn refresh_antigravity_quota(&mut self, force: bool) {
+        if !self.byok.has_credentials_for_key(&ProviderKey::Antigravity) {
+            self.antigravity_quota = None;
+            self.antigravity_quota_loading = false;
+            return;
+        }
+        if self.antigravity_quota_loading {
+            return;
+        }
+        if !force
+            && self
+                .last_antigravity_quota_fetch
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(15))
+        {
+            return;
+        }
+        self.last_antigravity_quota_fetch = Some(Instant::now());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = mpsc::channel();
+            self.antigravity_quota_rx = Some(rx);
+            self.antigravity_quota_loading = true;
+            let cfg = self.byok.clone();
+            let ctx_opt = self.egui_ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("rustudio-antigravity-quota".into())
+                .stack_size(ASSISTANT_WORKER_STACK_BYTES)
+                .spawn(move || {
+                    let res = byok::fetch_antigravity_quota_native(&cfg);
+                    let _ = tx.send(res);
+                    if let Some(c) = &ctx_opt {
+                        c.request_repaint();
+                    }
+                });
+        }
+    }
+
+    fn poll_antigravity_quota(&mut self, panel_open: bool) {
+        if let Some(rx) = &self.antigravity_quota_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.antigravity_quota_rx = None;
+                self.antigravity_quota_loading = false;
+                if let Ok(summary) = res {
+                    self.antigravity_quota = Some(summary);
+                }
+            }
+        }
+        if panel_open
+            && self.byok.provider.is_antigravity()
+            && self.byok.has_credentials_for_key(&ProviderKey::Antigravity)
+        {
+            let due = self
+                .last_antigravity_quota_fetch
+                .map(|t| t.elapsed() >= Duration::from_secs(120))
+                .unwrap_or(true);
+            if due {
+                self.refresh_antigravity_quota(false);
+            }
         }
     }
 
@@ -1049,6 +1119,7 @@ impl Assistant {
                     byok::antigravity_preset_models(),
                 );
                 self.refresh_provider_models(&ProviderKey::Antigravity, true);
+                self.refresh_antigravity_quota(true);
                 self.settings_open = false;
             }
             Err(err) => {
@@ -1059,6 +1130,7 @@ impl Assistant {
 
     fn poll_model_fetches(&mut self, panel_open: bool) {
         self.poll_antigravity_auth();
+        self.poll_antigravity_quota(panel_open);
         if let Some(rx) = &self.models_rx {
             let msgs: Vec<ModelsFetchMsg> = rx.try_iter().collect();
             for (key, fp, res) in msgs {
@@ -2975,6 +3047,9 @@ impl Editor {
                     // Refresh quota after a completed response.
                     if let Some(w) = &self.assistant.worker {
                         let _ = w.tx.send(WorkerCmd::FetchQuota);
+                    }
+                    if self.assistant.byok.provider.is_antigravity() {
+                        self.assistant.refresh_antigravity_quota(true);
                     }
                 }
             }

@@ -798,6 +798,7 @@ impl Editor {
         // ── 1. Clean full-width single-row header ────────────────────────────
         if !compact_ime {
             self.assistant_header_ui(ui);
+            self.assistant_antigravity_quota_strip_ui(ui);
         }
 
         // ── Inline Models & API keys settings view ───────────────────────────
@@ -1594,8 +1595,12 @@ impl Editor {
             }
             let (dot_col, dot_tip) = self.assistant_status_dot();
             let is_byok_active = self.assistant.byok.provider.is_byok();
+            let is_antigravity_active = self.assistant.byok.provider.is_antigravity();
             let quota_clone = (!is_byok_active)
                 .then(|| self.assistant.quota.clone())
+                .flatten();
+            let agy_quota_clone = is_antigravity_active
+                .then(|| self.assistant.antigravity_quota.clone())
                 .flatten();
             let auto_now = self.assistant.auto_approve;
             #[cfg(not(target_arch = "wasm32"))]
@@ -1708,6 +1713,64 @@ impl Editor {
                         }
                     }
 
+                    // Antigravity 5-hour & weekly quota section
+                    if let Some(aq) = &agy_quota_clone {
+                        for group in &aq.groups {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(&group.display_name)
+                                    .size(11.0)
+                                    .strong()
+                                    .color(text_muted()),
+                            );
+                            for (label, bucket_opt) in [
+                                ("5-hour limit", group.five_hour.as_ref()),
+                                ("Weekly limit", group.weekly.as_ref()),
+                            ] {
+                                let Some(b) = bucket_opt else { continue };
+                                let rem = b.remaining_fraction.clamp(0.0, 1.0);
+                                let pct_left = b.percent_remaining();
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(label).size(11.0).color(text_muted()));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{pct_left}% left"))
+                                                .size(11.0)
+                                                .color(text_bright()),
+                                        );
+                                    });
+                                });
+                                let (bar_r, _) =
+                                    ui.allocate_exact_size(Vec2::new(row_w, 4.0), Sense::hover());
+                                ui.painter().rect_filled(bar_r, 2.0, pill_bg());
+                                let fill_w = bar_r.width() * rem;
+                                if fill_w > 0.0 {
+                                    let fill_col = if rem <= 0.10 {
+                                        theme::error()
+                                    } else if rem <= 0.30 {
+                                        theme::warn()
+                                    } else {
+                                        theme::accent()
+                                    };
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(
+                                            bar_r.min,
+                                            Vec2::new(fill_w, bar_r.height()),
+                                        ),
+                                        2.0,
+                                        fill_col,
+                                    );
+                                }
+                                if let Some(r) = format_reset_countdown(&b.reset_time) {
+                                    ui.label(
+                                        RichText::new(r).size(10.0).color(text_faint()),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
                     ui.separator();
                     if menu_row_btn(
                         ui,
@@ -1814,6 +1877,119 @@ impl Editor {
         }
         if open_settings_delete {
             self.assistant.delete_active_thread();
+        }
+    }
+
+    fn assistant_antigravity_quota_strip_ui(&mut self, ui: &mut egui::Ui) {
+        if !self.assistant.byok.provider.is_antigravity()
+            || !self
+                .assistant
+                .byok
+                .has_credentials_for_key(&ProviderKey::Antigravity)
+        {
+            return;
+        }
+        let active_model = self
+            .assistant
+            .byok
+            .model_for_key(&ProviderKey::Antigravity)
+            .to_string();
+        let group_opt = self
+            .assistant
+            .antigravity_quota
+            .as_ref()
+            .and_then(|q| q.group_for_model(&active_model))
+            .cloned();
+        let Some(group) = group_opt else {
+            return;
+        };
+        if group.five_hour.is_none() && group.weekly.is_none() {
+            return;
+        }
+
+        let mut refresh_clicked = false;
+        Frame::new()
+            .fill(theme::surface())
+            .inner_margin(Margin::symmetric(12, 4))
+            .stroke(Stroke::new(1.0, theme::border_subtle()))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let items: Vec<(&str, &super::byok::AntigravityQuotaBucket)> = [
+                        group.five_hour.as_ref().map(|b| ("5h", b)),
+                        group.weekly.as_ref().map(|b| ("Weekly", b)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+
+                    let total_w = (ui.available_width() - 24.0).max(120.0);
+                    let slot_w = (total_w / items.len().max(1) as f32) - 8.0;
+
+                    for (short_lbl, b) in items {
+                        let rem = b.remaining_fraction.clamp(0.0, 1.0);
+                        let pct = b.percent_remaining();
+                        let fill_col = if rem <= 0.10 {
+                            theme::error()
+                        } else if rem <= 0.30 {
+                            theme::warn()
+                        } else {
+                            theme::accent()
+                        };
+                        let reset_tip = format_reset_countdown(&b.reset_time)
+                            .unwrap_or_else(|| "Tap refresh to update".into());
+                        let tip = format!("{}: {short_lbl} — {pct}% left ({reset_tip})", group.display_name);
+
+                        ui.vertical(|ui| {
+                            ui.set_width(slot_w.max(60.0));
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(short_lbl)
+                                        .size(10.0)
+                                        .color(text_muted()),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{pct}%"))
+                                            .size(10.0)
+                                            .strong()
+                                            .color(text_bright()),
+                                    );
+                                });
+                            });
+                            let (bar_r, bar_resp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width().max(40.0), 4.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(bar_r, 2.0, pill_bg());
+                            let fill_w = bar_r.width() * rem;
+                            if fill_w > 0.0 {
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(
+                                        bar_r.min,
+                                        Vec2::new(fill_w, bar_r.height()),
+                                    ),
+                                    2.0,
+                                    fill_col,
+                                );
+                            }
+                            bar_resp.on_hover_text(tip);
+                        });
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_btn(ui, "refresh", 12.0, 18.0, text_faint(), "Refresh usage")
+                            .clicked()
+                        {
+                            refresh_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if refresh_clicked {
+            self.assistant.refresh_antigravity_quota(true);
         }
     }
 

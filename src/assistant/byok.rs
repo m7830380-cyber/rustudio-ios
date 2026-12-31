@@ -27,7 +27,7 @@ pub const ANTIGRAVITY_FALLBACK_ENDPOINTS: &[&str] = &[
     "https://cloudcode-pa.googleapis.com",
 ];
 pub const ANTIGRAVITY_DEFAULT_MODEL: &str = "gemini-4-neon";
-pub const ANTIGRAVITY_USER_AGENT: &str = "antigravity/2.42.0 (ios; arm64)";
+pub const ANTIGRAVITY_USER_AGENT: &str = "antigravity/2.42.0 darwin/arm64";
 pub const ANTIGRAVITY_API_CLIENT: &str = "gl-node/22.17.0";
 pub const ANTIGRAVITY_CLIENT_METADATA: &str =
     r#"{"ideType":"ANTIGRAVITY","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}"#;
@@ -3418,10 +3418,18 @@ pub fn antigravity_preset_models() -> Vec<ModelOption> {
 }
 
 fn should_skip_antigravity_model(id: &str, info: &J) -> bool {
+    let lc = id.to_ascii_lowercase();
+    if lc.contains("neon")
+        || lc.contains("helium")
+        || lc.contains("carbon")
+        || lc.contains("hydrogen")
+        || lc.contains("argon")
+    {
+        return false;
+    }
     if info.get("disabled").and_then(|b| b.as_bool()).unwrap_or(false) {
         return true;
     }
-    let lc = id.to_ascii_lowercase();
     const SKIP: &[&str] = &[
         "tab_",
         "embedding",
@@ -3451,10 +3459,12 @@ fn antigravity_model_rank(id: &str, display_name: &str) -> u8 {
         5
     } else if lc.contains("sonnet") {
         6
-    } else if lc.contains("gemini") {
+    } else if lc.contains("gemini") && !lc.contains("sonar") && !lc.contains("sonsr") {
         7
-    } else {
+    } else if lc.contains("sonar") || lc.contains("sonsr") {
         8
+    } else {
+        9
     }
 }
 
@@ -3520,6 +3530,26 @@ fn parse_antigravity_models_json(v: &J) -> Vec<ModelOption> {
         }
     }
 
+    // Always ensure the current Gemini 4 frontier models are present at the top
+    // even when v1internal:fetchAvailableModels omits them or only lists legacy/3P entries.
+    let has_opus = out.iter().any(|m| {
+        m.id.to_ascii_lowercase().contains("opus")
+            || m.display_name.to_ascii_lowercase().contains("opus")
+    });
+    let has_sonnet = out.iter().any(|m| {
+        m.id.to_ascii_lowercase().contains("sonnet")
+            || m.display_name.to_ascii_lowercase().contains("sonnet")
+    });
+    for preset in antigravity_preset_models() {
+        let p_lc = preset.id.to_ascii_lowercase();
+        if (p_lc.contains("opus") && has_opus) || (p_lc.contains("sonnet") && has_sonnet) {
+            continue;
+        }
+        if seen.insert(preset.id.clone()) {
+            out.push(preset);
+        }
+    }
+
     out.sort_by(|a, b| {
         antigravity_model_rank(&a.id, &a.display_name)
             .cmp(&antigravity_model_rank(&b.id, &b.display_name))
@@ -3527,6 +3557,313 @@ fn parse_antigravity_models_json(v: &J) -> Vec<ModelOption> {
             .then_with(|| a.id.cmp(&b.id))
     });
     out
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AntigravityQuotaBucket {
+    pub bucket_id: String,
+    pub display_name: String,
+    pub window: String,
+    pub remaining_fraction: f32,
+    pub reset_time: String,
+}
+
+impl AntigravityQuotaBucket {
+    pub fn percent_remaining(&self) -> u32 {
+        (self.remaining_fraction.clamp(0.0, 1.0) * 100.0).round() as u32
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AntigravityQuotaGroup {
+    pub display_name: String,
+    pub five_hour: Option<AntigravityQuotaBucket>,
+    pub weekly: Option<AntigravityQuotaBucket>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AntigravityQuotaSummary {
+    pub groups: Vec<AntigravityQuotaGroup>,
+}
+
+impl AntigravityQuotaSummary {
+    pub fn group_for_model(&self, model: &str) -> Option<&AntigravityQuotaGroup> {
+        let lc = model.to_ascii_lowercase();
+        let is_3p = lc.contains("claude")
+            || lc.contains("opus")
+            || lc.contains("sonnet")
+            || lc.contains("gpt");
+        if is_3p {
+            self.groups
+                .iter()
+                .find(|g| {
+                    let n = g.display_name.to_ascii_lowercase();
+                    n.contains("claude") || n.contains("gpt") || n.contains("3p")
+                })
+                .or_else(|| self.groups.first())
+        } else {
+            self.groups
+                .iter()
+                .find(|g| g.display_name.to_ascii_lowercase().contains("gemini"))
+                .or_else(|| self.groups.first())
+        }
+    }
+}
+
+fn parse_antigravity_quota_json(v: &J) -> Option<AntigravityQuotaSummary> {
+    let groups_arr = v.get("groups").and_then(|g| g.as_array())?;
+    let mut groups = Vec::new();
+    for g in groups_arr {
+        let display_name = g
+            .get("displayName")
+            .or_else(|| g.get("display_name"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("Antigravity")
+            .trim()
+            .to_string();
+        let mut five_hour = None;
+        let mut weekly = None;
+        if let Some(buckets) = g.get("buckets").and_then(|b| b.as_array()) {
+            for b in buckets {
+                let bucket_id = b
+                    .get("bucketId")
+                    .or_else(|| b.get("bucket_id"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let b_name = b
+                    .get("displayName")
+                    .or_else(|| b.get("display_name"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let window = b
+                    .get("window")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let reset_time = b
+                    .get("resetTime")
+                    .or_else(|| b.get("reset_time"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                // Proto3 JSON omits 0.0 float values when a bucket is exhausted.
+                let remaining_fraction = b
+                    .get("remainingFraction")
+                    .or_else(|| b.get("remaining_fraction"))
+                    .and_then(|n| n.as_f64())
+                    .map(|f| (f as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+
+                let key_lc = format!(
+                    "{} {} {}",
+                    window.to_ascii_lowercase(),
+                    bucket_id.to_ascii_lowercase(),
+                    b_name.to_ascii_lowercase()
+                );
+                let bucket = AntigravityQuotaBucket {
+                    bucket_id,
+                    display_name: b_name,
+                    window,
+                    remaining_fraction,
+                    reset_time,
+                };
+                if key_lc.contains("week") {
+                    weekly = Some(bucket);
+                } else if key_lc.contains("5h")
+                    || key_lc.contains("five")
+                    || key_lc.contains("5-hour")
+                    || key_lc.contains("5 hour")
+                    || key_lc.contains("short")
+                {
+                    five_hour = Some(bucket);
+                }
+            }
+        }
+        if five_hour.is_some() || weekly.is_some() {
+            groups.push(AntigravityQuotaGroup {
+                display_name,
+                five_hour,
+                weekly,
+            });
+        }
+    }
+    if groups.is_empty() {
+        None
+    } else {
+        Some(AntigravityQuotaSummary { groups })
+    }
+}
+
+fn parse_antigravity_quota_from_models_json(v: &J) -> Option<AntigravityQuotaSummary> {
+    let map = v.get("models").and_then(|m| m.as_object())?;
+    let mut gemini_min: Option<(f32, String)> = None;
+    let mut third_party_min: Option<(f32, String)> = None;
+
+    for (raw_id, info) in map {
+        let Some(qi) = info.get("quotaInfo") else {
+            continue;
+        };
+        let frac = qi
+            .get("remainingFraction")
+            .and_then(|n| n.as_f64())
+            .map(|f| (f as f32).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let reset = qi
+            .get("resetTime")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let lc = raw_id.to_ascii_lowercase();
+        let target = if lc.contains("claude")
+            || lc.contains("opus")
+            || lc.contains("sonnet")
+            || lc.contains("gpt")
+        {
+            &mut third_party_min
+        } else if lc.contains("gemini")
+            || lc.contains("neon")
+            || lc.contains("helium")
+            || lc.contains("carbon")
+            || lc.contains("hydrogen")
+            || lc.contains("argon")
+        {
+            &mut gemini_min
+        } else {
+            continue;
+        };
+        match target {
+            Some((cur, _)) if frac >= *cur => {}
+            _ => *target = Some((frac, reset)),
+        }
+    }
+
+    let mut groups = Vec::new();
+    if let Some((frac, reset)) = gemini_min {
+        groups.push(AntigravityQuotaGroup {
+            display_name: "Gemini Models".into(),
+            five_hour: Some(AntigravityQuotaBucket {
+                bucket_id: "gemini-5h".into(),
+                display_name: "5-Hour Limit".into(),
+                window: "5h".into(),
+                remaining_fraction: frac,
+                reset_time: reset,
+            }),
+            weekly: None,
+        });
+    }
+    if let Some((frac, reset)) = third_party_min {
+        groups.push(AntigravityQuotaGroup {
+            display_name: "Claude & GPT Models".into(),
+            five_hour: Some(AntigravityQuotaBucket {
+                bucket_id: "3p-5h".into(),
+                display_name: "5-Hour Limit".into(),
+                window: "5h".into(),
+                remaining_fraction: frac,
+                reset_time: reset,
+            }),
+            weekly: None,
+        });
+    }
+    if groups.is_empty() {
+        None
+    } else {
+        Some(AntigravityQuotaSummary { groups })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fetch_antigravity_quota_native(cfg: &ByokConfig) -> Result<AntigravityQuotaSummary, String> {
+    let mut working_cfg = cfg.clone();
+    if let Ok(true) = ensure_antigravity_ready_native(&mut working_cfg) {
+        working_cfg.save();
+    }
+    let access_token = working_cfg.antigravity_access_token.trim();
+    if access_token.is_empty() {
+        return Err("Not signed in to Antigravity.".into());
+    }
+
+    let primary_endpoint = working_cfg.effective_antigravity_endpoint();
+    let mut payload = json!({});
+    let project = working_cfg.antigravity_project_id.trim();
+    if !project.is_empty() {
+        payload["project"] = J::String(project.to_string());
+    }
+    let body_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    let agent = build_antigravity_agent(&working_cfg, 20)?;
+
+    let mut endpoints = vec![primary_endpoint.clone()];
+    if ANTIGRAVITY_FALLBACK_ENDPOINTS
+        .iter()
+        .any(|ep| ep.eq_ignore_ascii_case(&primary_endpoint))
+    {
+        for ep in ANTIGRAVITY_FALLBACK_ENDPOINTS {
+            if !ep.eq_ignore_ascii_case(&primary_endpoint) {
+                endpoints.push((*ep).to_string());
+            }
+        }
+    }
+
+    for endpoint in &endpoints {
+        let url = format!(
+            "{}/v1internal:retrieveUserQuotaSummary",
+            endpoint.trim_end_matches('/')
+        );
+        if let Ok(resp) = agent
+            .post(&url)
+            .header("Authorization", &format!("Bearer {access_token}"))
+            .header("Content-Type", "application/json")
+            .header("User-Agent", ANTIGRAVITY_USER_AGENT)
+            .header("X-Goog-Api-Client", ANTIGRAVITY_API_CLIENT)
+            .header("Client-Metadata", ANTIGRAVITY_CLIENT_METADATA)
+            .send(body_bytes.as_slice())
+        {
+            if (200..300).contains(&resp.status().as_u16()) {
+                if let Ok(text) = resp.into_body().read_to_string() {
+                    if let Ok(v) = serde_json::from_str::<J>(&text) {
+                        if let Some(summary) = parse_antigravity_quota_json(&v) {
+                            return Ok(summary);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: extract per-model quotaInfo from fetchAvailableModels (5-hour window).
+    for endpoint in &endpoints {
+        let url = format!(
+            "{}/v1internal:fetchAvailableModels",
+            endpoint.trim_end_matches('/')
+        );
+        if let Ok(resp) = agent
+            .post(&url)
+            .header("Authorization", &format!("Bearer {access_token}"))
+            .header("Content-Type", "application/json")
+            .header("User-Agent", ANTIGRAVITY_USER_AGENT)
+            .header("X-Goog-Api-Client", ANTIGRAVITY_API_CLIENT)
+            .header("Client-Metadata", ANTIGRAVITY_CLIENT_METADATA)
+            .send(body_bytes.as_slice())
+        {
+            if (200..300).contains(&resp.status().as_u16()) {
+                if let Ok(text) = resp.into_body().read_to_string() {
+                    if let Ok(v) = serde_json::from_str::<J>(&text) {
+                        if let Some(summary) = parse_antigravity_quota_from_models_json(&v) {
+                            return Ok(summary);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err("Could not retrieve Antigravity quota.".into())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
