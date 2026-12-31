@@ -1925,7 +1925,7 @@ impl Editor {
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(
-                            "2. Paste the authorization code, callback URL, or OAuth token:",
+                            "2. After Google redirects to localhost (normal if Safari can't connect), copy the URL from Safari and paste it below (or paste a ya29. token / JSON):",
                         )
                         .size(11.0)
                         .color(text_muted()),

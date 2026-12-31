@@ -23,7 +23,7 @@ pub const ANTIGRAVITY_DEFAULT_ENDPOINT: &str = "https://cloudcode-pa.googleapis.
 pub const ANTIGRAVITY_DEFAULT_MODEL: &str = "gemini-2.5-pro";
 pub const ANTIGRAVITY_DEFAULT_CLIENT_ID: &str =
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
-pub const ANTIGRAVITY_REDIRECT_URI: &str = "https://codeassist.google.com/authcode";
+pub const ANTIGRAVITY_REDIRECT_URI: &str = "http://localhost:51121/oauth-callback";
 pub const ANTIGRAVITY_OAUTH_SCOPES: &str =
     "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile openid";
 
@@ -3662,13 +3662,24 @@ pub fn exchange_antigravity_auth_input_native(
         access_token = tok.trim().to_string();
     } else {
         let code = extract_query_param(trimmed, "code").unwrap_or_else(|| trimmed.to_string());
+        let redirect_uri = if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+            && trimmed.contains("code=")
+        {
+            trimmed
+                .split('?')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(ANTIGRAVITY_REDIRECT_URI)
+        } else {
+            ANTIGRAVITY_REDIRECT_URI
+        };
         let client_id = cfg.effective_antigravity_client_id();
         let client_secret = cfg.antigravity_client_secret.trim();
         let mut form = format!(
             "grant_type=authorization_code&code={}&client_id={}&redirect_uri={}",
             url_encode_component(&code),
             url_encode_component(&client_id),
-            url_encode_component(ANTIGRAVITY_REDIRECT_URI),
+            url_encode_component(redirect_uri),
         );
         if !code_verifier.trim().is_empty() {
             form.push_str("&code_verifier=");
@@ -3678,7 +3689,13 @@ pub fn exchange_antigravity_auth_input_native(
             form.push_str("&client_secret=");
             form.push_str(&url_encode_component(client_secret));
         }
-        let v = oauth_post_form_native(&form)?;
+        let v = oauth_post_form_native(&form).map_err(|e| {
+            if client_secret.is_empty() && e.contains("client_secret") {
+                "Google Desktop OAuth requires a Client Secret — enter it under Advanced → Client Secret (or paste a ya29. access token / JSON credentials directly).".to_string()
+            } else {
+                e
+            }
+        })?;
         access_token = v
             .get("access_token")
             .and_then(|s| s.as_str())
