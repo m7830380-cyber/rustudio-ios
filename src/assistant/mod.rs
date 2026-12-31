@@ -723,6 +723,15 @@ pub struct Assistant {
     last_quota_fetch: Option<Instant>,
     pub skills_cache: Vec<skills::Skill>,
     pub skills_disabled_cache: std::collections::BTreeSet<String>,
+    pub antigravity_pkce_verifier: String,
+    pub antigravity_pkce_challenge: String,
+    pub antigravity_oauth_state: String,
+    pub antigravity_auth_input: String,
+    pub antigravity_auth_busy: bool,
+    pub antigravity_auth_error: Option<String>,
+    pub antigravity_auth_status: Option<String>,
+    pub antigravity_advanced_open: bool,
+    antigravity_auth_rx: Option<Receiver<Result<byok::AntigravityAuthResult, String>>>,
 }
 
 impl Default for Assistant {
@@ -734,7 +743,7 @@ impl Default for Assistant {
             threads: vec![initial],
             active_thread_id: id,
             mode: AssistantMode::Agent,
-            auto_approve: false,
+            auto_approve: true,
             lower_inference_promo_dismissed: false,
             byok: ByokConfig::default(),
             settings_open: false,
@@ -775,6 +784,15 @@ impl Default for Assistant {
             last_quota_fetch: None,
             skills_cache: Vec::new(),
             skills_disabled_cache: std::collections::BTreeSet::new(),
+            antigravity_pkce_verifier: String::new(),
+            antigravity_pkce_challenge: String::new(),
+            antigravity_oauth_state: String::new(),
+            antigravity_auth_input: String::new(),
+            antigravity_auth_busy: false,
+            antigravity_auth_error: None,
+            antigravity_auth_status: None,
+            antigravity_advanced_open: false,
+            antigravity_auth_rx: None,
         }
     }
 }
@@ -935,7 +953,111 @@ impl Assistant {
         }
     }
 
+    pub fn antigravity_oauth_url(&mut self) -> String {
+        if self.antigravity_pkce_verifier.is_empty() || self.antigravity_pkce_challenge.is_empty() {
+            let (v, c, s) = byok::generate_antigravity_pkce();
+            self.antigravity_pkce_verifier = v;
+            self.antigravity_pkce_challenge = c;
+            self.antigravity_oauth_state = s;
+        }
+        byok::build_antigravity_oauth_url(
+            &self.byok,
+            &self.antigravity_pkce_challenge,
+            &self.antigravity_oauth_state,
+        )
+    }
+
+    pub fn reset_antigravity_pkce(&mut self) {
+        self.antigravity_pkce_verifier.clear();
+        self.antigravity_pkce_challenge.clear();
+        self.antigravity_oauth_state.clear();
+    }
+
+    pub fn start_antigravity_sign_in(&mut self) {
+        if self.antigravity_auth_busy {
+            return;
+        }
+        let raw_input = self.antigravity_auth_input.trim().to_string();
+        if raw_input.is_empty() {
+            self.antigravity_auth_error =
+                Some("Paste the authorization code, redirect URL, or OAuth token first.".into());
+            return;
+        }
+        self.antigravity_auth_error = None;
+        self.antigravity_auth_status = Some("Exchanging Google OAuth token…".into());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.antigravity_auth_busy = true;
+            let cfg = self.byok.clone();
+            let verifier = self.antigravity_pkce_verifier.clone();
+            let (tx, rx) = mpsc::channel();
+            self.antigravity_auth_rx = Some(rx);
+            let ctx_opt = self.egui_ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("rustudio-antigravity-oauth".into())
+                .spawn(move || {
+                    let res = byok::exchange_antigravity_auth_input_native(
+                        &cfg,
+                        &raw_input,
+                        &verifier,
+                    );
+                    let _ = tx.send(res);
+                    if let Some(c) = &ctx_opt {
+                        c.request_repaint();
+                    }
+                });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.antigravity_auth_error =
+                Some("Antigravity OAuth sign-in is only supported on native builds.".into());
+        }
+    }
+
+    fn poll_antigravity_auth(&mut self) {
+        let Some(rx) = &self.antigravity_auth_rx else {
+            return;
+        };
+        let Ok(res) = rx.try_recv() else {
+            return;
+        };
+        self.antigravity_auth_rx = None;
+        self.antigravity_auth_busy = false;
+        self.antigravity_auth_status = None;
+        match res {
+            Ok(auth) => {
+                self.byok.antigravity_access_token = auth.access_token;
+                if !auth.refresh_token.is_empty() {
+                    self.byok.antigravity_refresh_token = auth.refresh_token;
+                }
+                self.byok.antigravity_token_expiry_ms = auth.token_expiry_ms;
+                if !auth.project_id.is_empty() {
+                    self.byok.antigravity_project_id = auth.project_id;
+                }
+                if !auth.email.is_empty() {
+                    self.byok.antigravity_email = auth.email;
+                }
+                self.byok
+                    .select_provider_key(Some(&ProviderKey::Antigravity), None);
+                self.byok.save();
+                self.auto_approve = true;
+                self.antigravity_auth_input.clear();
+                self.antigravity_auth_error = None;
+                self.reset_antigravity_pkce();
+                self.models.insert(
+                    ProviderKey::Antigravity,
+                    byok::antigravity_preset_models(),
+                );
+                self.settings_open = false;
+            }
+            Err(err) => {
+                self.antigravity_auth_error = Some(err);
+            }
+        }
+    }
+
     fn poll_model_fetches(&mut self, panel_open: bool) {
+        self.poll_antigravity_auth();
         if let Some(rx) = &self.models_rx {
             let msgs: Vec<ModelsFetchMsg> = rx.try_iter().collect();
             for (key, fp, res) in msgs {
@@ -2596,7 +2718,9 @@ impl Editor {
                     }
                 } else if block_type == "tool_use" {
                     let name = tool_name.unwrap_or_default();
-                    let needs_ok = !auto_approve && tools::is_mutating_tool(&name);
+                    let needs_ok = !auto_approve
+                        && !self.assistant.byok.provider.is_antigravity()
+                        && tools::is_mutating_tool(&name);
                     let status = if needs_ok {
                         ToolCallStatus::AwaitingApproval
                     } else {

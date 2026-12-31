@@ -686,6 +686,8 @@ impl Editor {
             let model = self.assistant.byok.active_model();
             return if self.assistant.byok.is_byok_ready() {
                 (OK_GREEN, format!("{prov} ({model}) · Full MCP"))
+            } else if self.assistant.byok.provider.is_antigravity() {
+                (theme::warn(), "Antigravity: Sign in with Google".into())
             } else {
                 (theme::warn(), format!("{prov}: API key needed"))
             };
@@ -804,8 +806,15 @@ impl Editor {
             return;
         }
 
-        // ── Signed-out state (only blocks when no Roblox session AND no BYOK key) ─
-        if !self.assistant.byok.provider.is_byok() && self.game.account.active_id().is_none() {
+        // ── Signed-out state ─────────────────────────────────────────────────
+        let needs_antigravity_login = self.assistant.byok.provider.is_antigravity()
+            && !self
+                .assistant
+                .byok
+                .has_credentials_for_key(&ProviderKey::Antigravity);
+        let needs_roblox_login =
+            !self.assistant.byok.provider.is_byok() && self.game.account.active_id().is_none();
+        if needs_antigravity_login || needs_roblox_login {
             if let Some(first_key) = self
                 .assistant
                 .byok
@@ -816,29 +825,57 @@ impl Editor {
                 self.assistant.byok.select_provider_key(Some(&first_key), None);
                 self.assistant.byok.save();
             } else {
-                ui.add_space(36.0);
-                ui.vertical_centered(|ui| {
-                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(ir.center(), 17.0, pill_bg());
-                    ti::paint(ui.painter(), ir.shrink(8.0), "sparkles", text_bright());
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("AI Assistant").size(15.0).strong().color(text_bright()));
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Sign in to Roblox to use Studio Assistant, or bring your own API key (Anthropic, OpenAI, Gemini) with full MCP access.")
-                            .size(12.0)
-                            .color(text_muted()),
-                    );
-                    ui.add_space(14.0);
-                    if pill_button(ui, "Sign in to Roblox", theme::accent(), theme::text_on(theme::accent())).clicked() {
-                        self.game.account.open = true;
-                    }
-                    ui.add_space(8.0);
-                    if pill_button(ui, "Use your own API key", pill_bg(), text_bright()).clicked() {
-                        self.assistant.settings_open = true;
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        Frame::new()
+                            .inner_margin(Margin::symmetric(14, 16))
+                            .show(ui, |ui| {
+                                let w = ui.available_width().max(180.0);
+                                ui.set_width(w);
+                                ui.vertical_centered(|ui| {
+                                    let (ir, _) =
+                                        ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                                    ui.painter().circle_filled(ir.center(), 17.0, pill_bg());
+                                    ti::paint(
+                                        ui.painter(),
+                                        ir.shrink(8.0),
+                                        "sparkles",
+                                        text_bright(),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new("Antigravity Assistant")
+                                            .size(15.0)
+                                            .strong()
+                                            .color(text_bright()),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("Full MCP Studio control — sign in with Google OAuth (copy link, open in browser, paste code/token).")
+                                            .size(11.5)
+                                            .color(text_muted()),
+                                    );
+                                });
+                                ui.add_space(12.0);
+                                if self.antigravity_oauth_card_ui(ui) {
+                                    self.assistant.byok.save();
+                                }
+                                ui.add_space(10.0);
+                                ui.vertical_centered(|ui| {
+                                    if pill_button(
+                                        ui,
+                                        "Other providers & API keys",
+                                        pill_bg(),
+                                        text_muted(),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.assistant.settings_open = true;
+                                    }
+                                });
+                            });
+                    });
                 return;
             }
         }
@@ -1780,6 +1817,282 @@ impl Editor {
         }
     }
 
+    fn antigravity_oauth_card_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+        let signed_in = self
+            .assistant
+            .byok
+            .has_credentials_for_key(&ProviderKey::Antigravity);
+        let is_active = self.assistant.byok.provider.is_antigravity();
+
+        Frame::new()
+            .fill(composer_bg())
+            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(
+                1.0,
+                if is_active && signed_in {
+                    theme::accent()
+                } else {
+                    border_subtle()
+                },
+            ))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                let inner_w = ui.available_width().max(140.0);
+                ui.set_width(inner_w);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Antigravity (Google OAuth)")
+                            .size(12.5)
+                            .strong()
+                            .color(text_bright()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if signed_in {
+                            if pill_button(ui, "Sign out", pill_bg(), text_muted()).clicked() {
+                                self.assistant.byok.clear_antigravity_auth();
+                                self.assistant.antigravity_auth_error = None;
+                                self.assistant.antigravity_auth_status = None;
+                                changed = true;
+                            }
+                            if !is_active {
+                                ui.add_space(4.0);
+                                if pill_button(
+                                    ui,
+                                    "Use",
+                                    theme::accent(),
+                                    theme::text_on(theme::accent()),
+                                )
+                                .clicked()
+                                {
+                                    self.assistant
+                                        .byok
+                                        .select_provider_key(Some(&ProviderKey::Antigravity), None);
+                                    self.assistant.auto_approve = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    });
+                });
+
+                if signed_in {
+                    ui.add_space(4.0);
+                    let who = if !self.assistant.byok.antigravity_email.trim().is_empty() {
+                        format!("Signed in as {}", self.assistant.byok.antigravity_email.trim())
+                    } else {
+                        "Signed in with Google OAuth".to_string()
+                    };
+                    ui.label(RichText::new(who).size(11.0).color(theme::success()));
+                    if !self.assistant.byok.antigravity_project_id.trim().is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Project: {}",
+                                self.assistant.byok.antigravity_project_id.trim()
+                            ))
+                            .size(10.5)
+                            .color(text_muted()),
+                        );
+                    }
+                } else {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("1. Copy or open the Google OAuth link in your browser:")
+                            .size(11.0)
+                            .color(text_muted()),
+                    );
+                    ui.add_space(4.0);
+                    let oauth_url = self.assistant.antigravity_oauth_url();
+                    ui.horizontal_wrapped(|ui| {
+                        if pill_button(
+                            ui,
+                            "Copy OAuth Link",
+                            theme::accent(),
+                            theme::text_on(theme::accent()),
+                        )
+                        .clicked()
+                        {
+                            assistant_copy_text(ui.ctx(), oauth_url.clone());
+                            self.assistant.antigravity_auth_status =
+                                Some("OAuth link copied — open it in Safari/browser.".into());
+                        }
+                        if pill_button(ui, "Open in Browser", pill_bg(), text_bright()).clicked() {
+                            open_external_url(ui.ctx(), &oauth_url);
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "2. Paste the authorization code, callback URL, or OAuth token:",
+                        )
+                        .size(11.0)
+                        .color(text_muted()),
+                    );
+                    ui.add_space(4.0);
+                    let resp = ui.add_sized(
+                        Vec2::new(inner_w, 28.0),
+                        egui::TextEdit::singleline(&mut self.assistant.antigravity_auth_input)
+                            .hint_text("4/0A… or redirect URL or ya29.…"),
+                    );
+                    let _ = assistant_text_edit_long_press_menu(
+                        ui,
+                        &resp,
+                        &mut self.assistant.antigravity_auth_input,
+                        true,
+                        true,
+                    );
+                    let enter_pressed =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let busy = self.assistant.antigravity_auth_busy;
+                        let sign_label = if busy { "Signing in…" } else { "Sign In" };
+                        let btn = pill_button(
+                            ui,
+                            sign_label,
+                            theme::accent(),
+                            theme::text_on(theme::accent()),
+                        );
+                        if !busy && (btn.clicked() || enter_pressed) {
+                            self.assistant.start_antigravity_sign_in();
+                        }
+                        #[cfg(any(target_os = "ios", target_os = "android"))]
+                        {
+                            ui.add_space(4.0);
+                            if pill_button(ui, "Paste", pill_bg(), text_bright()).clicked() {
+                                if let Some(clip) = crate::android_bridge::clipboard_get() {
+                                    self.assistant.antigravity_auth_input = clip;
+                                }
+                            }
+                        }
+                    });
+                }
+
+                if let Some(status) = &self.assistant.antigravity_auth_status {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(status).size(10.5).color(text_muted()));
+                }
+                if let Some(err) = &self.assistant.antigravity_auth_error {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(err)
+                            .size(10.5)
+                            .color(Color32::from_rgb(248, 150, 150)),
+                    );
+                }
+
+                ui.add_space(6.0);
+                let adv_label = if self.assistant.antigravity_advanced_open {
+                    "▾ Advanced (Endpoint / Project / Client ID)"
+                } else {
+                    "▸ Advanced (Endpoint / Project / Client ID)"
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(adv_label).size(10.5).color(text_muted()))
+                            .frame(false),
+                    )
+                    .clicked()
+                {
+                    self.assistant.antigravity_advanced_open =
+                        !self.assistant.antigravity_advanced_open;
+                }
+                if self.assistant.antigravity_advanced_open {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Endpoint URL").size(10.0).color(text_muted()));
+                    let ep_resp = ui.add_sized(
+                        Vec2::new(inner_w, 24.0),
+                        egui::TextEdit::singleline(&mut self.assistant.byok.antigravity_endpoint)
+                            .hint_text(super::byok::ANTIGRAVITY_DEFAULT_ENDPOINT),
+                    );
+                    let ep_ed = assistant_text_edit_long_press_menu(
+                        ui,
+                        &ep_resp,
+                        &mut self.assistant.byok.antigravity_endpoint,
+                        true,
+                        false,
+                    );
+                    if ep_resp.changed() || ep_ed {
+                        changed = true;
+                    }
+
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Project ID (auto-detected if empty)")
+                            .size(10.0)
+                            .color(text_muted()),
+                    );
+                    let pr_resp = ui.add_sized(
+                        Vec2::new(inner_w, 24.0),
+                        egui::TextEdit::singleline(&mut self.assistant.byok.antigravity_project_id)
+                            .hint_text("auto"),
+                    );
+                    let pr_ed = assistant_text_edit_long_press_menu(
+                        ui,
+                        &pr_resp,
+                        &mut self.assistant.byok.antigravity_project_id,
+                        true,
+                        false,
+                    );
+                    if pr_resp.changed() || pr_ed {
+                        changed = true;
+                    }
+
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("OAuth Client ID")
+                            .size(10.0)
+                            .color(text_muted()),
+                    );
+                    let cid_resp = ui.add_sized(
+                        Vec2::new(inner_w, 24.0),
+                        egui::TextEdit::singleline(&mut self.assistant.byok.antigravity_client_id)
+                            .hint_text(super::byok::ANTIGRAVITY_DEFAULT_CLIENT_ID),
+                    );
+                    let cid_ed = assistant_text_edit_long_press_menu(
+                        ui,
+                        &cid_resp,
+                        &mut self.assistant.byok.antigravity_client_id,
+                        true,
+                        false,
+                    );
+                    if cid_resp.changed() || cid_ed {
+                        changed = true;
+                    }
+
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("OAuth Client Secret (optional)")
+                            .size(10.0)
+                            .color(text_muted()),
+                    );
+                    let cs_resp = ui.add_sized(
+                        Vec2::new(inner_w, 24.0),
+                        egui::TextEdit::singleline(
+                            &mut self.assistant.byok.antigravity_client_secret,
+                        )
+                        .password(true)
+                        .hint_text("optional"),
+                    );
+                    let cs_ed = assistant_text_edit_long_press_menu(
+                        ui,
+                        &cs_resp,
+                        &mut self.assistant.byok.antigravity_client_secret,
+                        true,
+                        true,
+                    );
+                    if cs_resp.changed() || cs_ed {
+                        changed = true;
+                    }
+                }
+            });
+
+        changed
+    }
+
     fn assistant_settings_ui(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         let mut refresh_now = false;
@@ -1826,6 +2139,11 @@ impl Editor {
                             });
                         });
                         ui.add_space(12.0);
+
+                        if self.antigravity_oauth_card_ui(ui) {
+                            changed = true;
+                        }
+                        ui.add_space(10.0);
 
                         // Featured LowerInference referral card in the API keys area
                         // (auto-hides once LowerInference is already configured below).

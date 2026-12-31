@@ -616,16 +616,23 @@ impl<'db, R: Read> DeserializerState<'db, R> {
                     for instance in instances {
                         let buffer = chunk.read_binary_string()?;
 
-                        let value = Tags::decode(buffer.as_ref()).map_err(|_| {
-                            InnerError::InvalidPropData {
-                                type_name: type_name.to_string(),
-                                prop_name: prop_name.clone(),
-                                valid_value: "a list of valid null-delimited UTF-8 strings",
-                                actual_value: "invalid UTF-8".to_string(),
+                        match Tags::decode(buffer.as_ref()) {
+                            Ok(value) => {
+                                add_property(&mut col, instance, value.into());
                             }
-                        })?;
-
-                        add_property(&mut col, instance, value.into());
+                            Err(_) => {
+                                log::warn!(
+                                    "Failed to decode Tags on {}.{} as UTF-8; falling back to BinaryString.",
+                                    type_name,
+                                    prop_name,
+                                );
+                                add_property(
+                                    &mut col,
+                                    instance,
+                                    BinaryString::from(buffer).into(),
+                                );
+                            }
+                        }
                     }
                 }
                 VariantType::Attributes => {
@@ -1389,16 +1396,23 @@ rbx-dom may require changes to fully support this property. Please open an issue
                                 actual_value: format!("{value:?}"),
                             })?;
 
-                        add_property(&mut col, instance,
-                            Tags::decode(tags_shared_string.data())
-                                .map_err(|_| InnerError::InvalidPropData {
-                                    type_name: type_name.to_string(),
-                                    prop_name: prop_name.clone(),
-                                    valid_value: "a list of valid null-delimited UTF-8 strings",
-                                    actual_value: "invalid UTF-8".to_string(),
-                                })?
-                                .into(),
-                        );
+                        match Tags::decode(tags_shared_string.data()) {
+                            Ok(tags) => {
+                                add_property(&mut col, instance, tags.into());
+                            }
+                            Err(_) => {
+                                log::warn!(
+                                    "Failed to decode SharedString Tags on {}.{} as UTF-8; falling back to BinaryString.",
+                                    type_name,
+                                    prop_name,
+                                );
+                                add_property(
+                                    &mut col,
+                                    instance,
+                                    BinaryString::from(tags_shared_string.data().to_vec()).into(),
+                                );
+                            }
+                        }
                     }
                 }
                 invalid_type => {

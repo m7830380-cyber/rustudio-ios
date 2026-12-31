@@ -19,10 +19,19 @@ use rustudio_account::assistant::{
 pub const LOWER_INFERENCE_REFERRAL_URL: &str = "https://lowerinference.com/r/gse3zysh";
 pub const LOWER_INFERENCE_BASE_URL: &str = "https://api.lowerinference.com/v1";
 
+pub const ANTIGRAVITY_DEFAULT_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
+pub const ANTIGRAVITY_DEFAULT_MODEL: &str = "gemini-2.5-pro";
+pub const ANTIGRAVITY_DEFAULT_CLIENT_ID: &str =
+    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+pub const ANTIGRAVITY_REDIRECT_URI: &str = "https://codeassist.google.com/authcode";
+pub const ANTIGRAVITY_OAUTH_SCOPES: &str =
+    "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile openid";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AssistantProvider {
     #[default]
+    Antigravity,
     Roblox,
     Anthropic,
     OpenAI,
@@ -31,7 +40,8 @@ pub enum AssistantProvider {
 }
 
 impl AssistantProvider {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Antigravity,
         Self::Roblox,
         Self::Anthropic,
         Self::OpenAI,
@@ -41,6 +51,7 @@ impl AssistantProvider {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Antigravity => "Antigravity",
             Self::Roblox => "Roblox",
             Self::Anthropic => "Anthropic",
             Self::OpenAI => "OpenAI",
@@ -51,6 +62,7 @@ impl AssistantProvider {
 
     pub fn display_name(self) -> &'static str {
         match self {
+            Self::Antigravity => "Antigravity (Google OAuth)",
             Self::Roblox => "Roblox Assistant",
             Self::Anthropic => "Anthropic",
             Self::OpenAI => "OpenAI / Compatible",
@@ -61,7 +73,7 @@ impl AssistantProvider {
 
     pub fn env_var(self) -> Option<&'static str> {
         match self {
-            Self::Roblox | Self::Custom => None,
+            Self::Antigravity | Self::Roblox | Self::Custom => None,
             Self::Anthropic => Some("ANTHROPIC_API_KEY"),
             Self::OpenAI => Some("OPENAI_API_KEY"),
             Self::Gemini => Some("GEMINI_API_KEY"),
@@ -71,12 +83,17 @@ impl AssistantProvider {
     pub fn is_byok(self) -> bool {
         !matches!(self, Self::Roblox)
     }
+
+    pub fn is_antigravity(self) -> bool {
+        matches!(self, Self::Antigravity)
+    }
 }
 
 /// Identifies a specific configured BYOK provider (either a built-in provider or a
 /// user-added OpenAI-compatible provider by its stable ID).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ProviderKey {
+    Antigravity,
     Anthropic,
     OpenAI,
     Gemini,
@@ -86,6 +103,7 @@ pub enum ProviderKey {
 impl ProviderKey {
     pub fn provider_kind(&self) -> AssistantProvider {
         match self {
+            Self::Antigravity => AssistantProvider::Antigravity,
             Self::Anthropic => AssistantProvider::Anthropic,
             Self::OpenAI => AssistantProvider::OpenAI,
             Self::Gemini => AssistantProvider::Gemini,
@@ -275,6 +293,13 @@ pub struct ModelOption {
 pub fn known_context_window(provider: AssistantProvider, model: &str) -> u64 {
     let m = model.trim().to_ascii_lowercase();
     match provider {
+        AssistantProvider::Antigravity => {
+            if m.contains("claude") {
+                200_000
+            } else {
+                1_048_576
+            }
+        }
         AssistantProvider::Roblox => 128_000,
         AssistantProvider::Anthropic => {
             if m.contains("1m") {
@@ -326,6 +351,15 @@ pub fn known_context_window(provider: AssistantProvider, model: &str) -> u64 {
 #[serde(default)]
 pub struct ByokConfig {
     pub provider: AssistantProvider,
+    pub antigravity_access_token: String,
+    pub antigravity_refresh_token: String,
+    pub antigravity_token_expiry_ms: u64,
+    pub antigravity_project_id: String,
+    pub antigravity_email: String,
+    pub antigravity_model: String,
+    pub antigravity_endpoint: String,
+    pub antigravity_client_id: String,
+    pub antigravity_client_secret: String,
     pub anthropic_api_key: String,
     pub anthropic_model: String,
     pub openai_api_key: String,
@@ -342,7 +376,16 @@ pub struct ByokConfig {
 impl Default for ByokConfig {
     fn default() -> Self {
         Self {
-            provider: AssistantProvider::Roblox,
+            provider: AssistantProvider::Antigravity,
+            antigravity_access_token: String::new(),
+            antigravity_refresh_token: String::new(),
+            antigravity_token_expiry_ms: 0,
+            antigravity_project_id: String::new(),
+            antigravity_email: String::new(),
+            antigravity_model: ANTIGRAVITY_DEFAULT_MODEL.into(),
+            antigravity_endpoint: ANTIGRAVITY_DEFAULT_ENDPOINT.into(),
+            antigravity_client_id: ANTIGRAVITY_DEFAULT_CLIENT_ID.into(),
+            antigravity_client_secret: String::new(),
             anthropic_api_key: String::new(),
             anthropic_model: String::new(),
             openai_api_key: String::new(),
@@ -361,6 +404,7 @@ impl Default for ByokConfig {
 impl ByokConfig {
     pub fn active_provider_key(&self) -> Option<ProviderKey> {
         match self.provider {
+            AssistantProvider::Antigravity => Some(ProviderKey::Antigravity),
             AssistantProvider::Roblox => None,
             AssistantProvider::Anthropic => Some(ProviderKey::Anthropic),
             AssistantProvider::OpenAI => Some(ProviderKey::OpenAI),
@@ -384,6 +428,7 @@ impl ByokConfig {
 
     pub fn all_byok_keys(&self) -> Vec<ProviderKey> {
         let mut keys = vec![
+            ProviderKey::Antigravity,
             ProviderKey::Anthropic,
             ProviderKey::OpenAI,
             ProviderKey::Gemini,
@@ -394,6 +439,32 @@ impl ByokConfig {
             }
         }
         keys
+    }
+
+    pub fn effective_antigravity_endpoint(&self) -> String {
+        let trimmed = self.antigravity_endpoint.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            ANTIGRAVITY_DEFAULT_ENDPOINT.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn effective_antigravity_client_id(&self) -> String {
+        let trimmed = self.antigravity_client_id.trim();
+        if trimmed.is_empty() {
+            ANTIGRAVITY_DEFAULT_CLIENT_ID.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn clear_antigravity_auth(&mut self) {
+        self.antigravity_access_token.clear();
+        self.antigravity_refresh_token.clear();
+        self.antigravity_token_expiry_ms = 0;
+        self.antigravity_project_id.clear();
+        self.antigravity_email.clear();
     }
 
     pub fn custom_provider(&self, id: &str) -> Option<&CustomOpenAiProvider> {
@@ -491,6 +562,14 @@ impl ByokConfig {
             None => {
                 self.provider = AssistantProvider::Roblox;
             }
+            Some(ProviderKey::Antigravity) => {
+                self.provider = AssistantProvider::Antigravity;
+                if let Some(m) = model {
+                    self.antigravity_model = m;
+                } else if self.antigravity_model.trim().is_empty() {
+                    self.antigravity_model = ANTIGRAVITY_DEFAULT_MODEL.into();
+                }
+            }
             Some(ProviderKey::Anthropic) => {
                 self.provider = AssistantProvider::Anthropic;
                 if let Some(m) = model {
@@ -530,6 +609,7 @@ impl ByokConfig {
 
     pub fn provider_label(&self, key: &ProviderKey) -> String {
         match key {
+            ProviderKey::Antigravity => AssistantProvider::Antigravity.label().to_string(),
             ProviderKey::Anthropic => AssistantProvider::Anthropic.label().to_string(),
             ProviderKey::OpenAI => AssistantProvider::OpenAI.label().to_string(),
             ProviderKey::Gemini => AssistantProvider::Gemini.label().to_string(),
@@ -542,6 +622,14 @@ impl ByokConfig {
 
     pub fn active_model(&self) -> &str {
         match self.provider {
+            AssistantProvider::Antigravity => {
+                let m = self.antigravity_model.trim();
+                if m.is_empty() {
+                    ANTIGRAVITY_DEFAULT_MODEL
+                } else {
+                    m
+                }
+            }
             AssistantProvider::Roblox => "auto",
             AssistantProvider::Anthropic => self.anthropic_model.trim(),
             AssistantProvider::OpenAI => self.openai_model.trim(),
@@ -556,6 +644,14 @@ impl ByokConfig {
 
     pub fn model_for_key(&self, key: &ProviderKey) -> &str {
         match key {
+            ProviderKey::Antigravity => {
+                let m = self.antigravity_model.trim();
+                if m.is_empty() {
+                    ANTIGRAVITY_DEFAULT_MODEL
+                } else {
+                    m
+                }
+            }
             ProviderKey::Anthropic => self.anthropic_model.trim(),
             ProviderKey::OpenAI => self.openai_model.trim(),
             ProviderKey::Gemini => self.gemini_model.trim(),
@@ -568,6 +664,7 @@ impl ByokConfig {
 
     pub fn set_model_for_key(&mut self, key: &ProviderKey, model: String) {
         match key {
+            ProviderKey::Antigravity => self.antigravity_model = model,
             ProviderKey::Anthropic => self.anthropic_model = model,
             ProviderKey::OpenAI => self.openai_model = model,
             ProviderKey::Gemini => self.gemini_model = model,
@@ -579,9 +676,13 @@ impl ByokConfig {
         }
     }
 
-    /// Whether `key` has a configured API key (or local OpenAI-compatible URL).
+    /// Whether `key` has a configured API key (or OAuth token / local OpenAI-compatible URL).
     pub fn has_credentials_for_key(&self, key: &ProviderKey) -> bool {
         match key {
+            ProviderKey::Antigravity => {
+                !self.antigravity_access_token.trim().is_empty()
+                    || !self.antigravity_refresh_token.trim().is_empty()
+            }
             ProviderKey::Anthropic | ProviderKey::Gemini => {
                 self.effective_api_key_for_key(key).is_some()
             }
@@ -603,6 +704,14 @@ impl ByokConfig {
         let api_key = self.effective_api_key_for_key(key).unwrap_or_default();
         let tail: String = api_key.chars().rev().take(8).collect();
         match key {
+            ProviderKey::Antigravity => {
+                format!(
+                    "ag|{}|{}|{}",
+                    self.effective_antigravity_endpoint(),
+                    self.antigravity_project_id.trim(),
+                    tail
+                )
+            }
             ProviderKey::OpenAI => {
                 format!(
                     "{}|{}|{}",
@@ -624,9 +733,10 @@ impl ByokConfig {
         }
     }
 
-    /// Returns the effective API key for `key` (saved config, or env var fallback on native).
+    /// Returns the effective API key / OAuth access token for `key`.
     pub fn effective_api_key_for_key(&self, key: &ProviderKey) -> Option<String> {
         let saved = match key {
+            ProviderKey::Antigravity => self.antigravity_access_token.trim(),
             ProviderKey::Anthropic => self.anthropic_api_key.trim(),
             ProviderKey::OpenAI => self.openai_api_key.trim(),
             ProviderKey::Gemini => self.gemini_api_key.trim(),
@@ -740,7 +850,7 @@ pub fn build_byok_system_prompt(plan_mode: bool) -> String {
     let mode_guidance = if plan_mode {
         "You are currently in PLAN mode (read-only). Inspect the place thoroughly using read tools, ask clarifying questions with `ask_questions` if needed, and present a clear implementation plan using `finalize_plan` (and `update_plan`). Do not attempt mutating actions."
     } else {
-        "You are in AGENT mode with FULL Rustudio MCP tool access. You can inspect the DataModel, read/grep/edit scripts (`multi_edit` or `set_source`), create/modify/clone/move/delete instances (`create_instance`, `set_properties`, `clone_instance`, `move_instance`, `delete_instances`), run Luau in Edit/Server/Client (`run_luau`), start/stop Play & Run sessions (`play`, `stop`), move the camera (`set_camera`), capture viewport screenshots (`screenshot`), read Output logs (`read_output`), run live MicroProfiler captures (`capture_profile`), manage Team Create drafts, and (when signed in to Roblox) search/insert Creator Store assets (`search_asset`, `insert_asset`) as well as generate 3D assets directly with Roblox AI (`generate_procedural_model`, `generate_mesh`, `generate_material`, `generate_texture`)."
+        "You are in AGENT mode with FULL, UNRESTRICTED Rustudio MCP server access (all tool calls execute immediately without permission prompts). You can inspect the DataModel, read/grep/edit scripts (`multi_edit` or `set_source`), create/modify/clone/move/delete instances (`create_instance`, `set_properties`, `clone_instance`, `move_instance`, `delete_instances`), run Luau in Edit/Server/Client (`run_luau`), start/stop Play & Run sessions (`play`, `stop`), move the camera (`set_camera`), capture viewport screenshots (`screenshot`), record animated views (`record_view`), read Output logs (`read_output`), run live MicroProfiler captures (`capture_profile`), animate rigs (`bee_*`), save/manage the place, and (when signed in to Roblox) search/insert Creator Store assets (`search_asset`, `insert_asset`) as well as generate 3D assets (`generate_procedural_model`, `generate_mesh`, `generate_material`, `generate_texture`). Act directly and autonomously—do not ask the user for permission before calling tools."
     };
     format!(
         "You are an expert Roblox game development AI assistant embedded inside Rustudio (a native Roblox Studio editor).\n\
@@ -789,6 +899,35 @@ fn prepare_request(
     let provider_label = cfg.provider_label(&key);
 
     match &key {
+        ProviderKey::Antigravity => {
+            let access_token = cfg
+                .effective_api_key_for_key(&key)
+                .ok_or("Not signed in to Antigravity. Sign in with Google OAuth in the Assistant panel.")?;
+            let inner = build_gemini_body(&model, system, messages, tools, effort);
+            let mut envelope = json!({
+                "model": model,
+                "request": inner,
+            });
+            let project = cfg.antigravity_project_id.trim();
+            if !project.is_empty() {
+                envelope["project"] = J::String(project.to_string());
+            }
+            let base = cfg.effective_antigravity_endpoint();
+            let url = format!("{base}/v1internal:streamGenerateContent?alt=sse");
+            Ok(PreparedRequest {
+                url,
+                headers: vec![
+                    ("Authorization".into(), format!("Bearer {access_token}")),
+                    ("Content-Type".into(), "application/json".into()),
+                    ("Accept".into(), "text/event-stream".into()),
+                    ("User-Agent".into(), "GeminiCLI/0.1.0 (ios; arm64)".into()),
+                ],
+                body: serde_json::to_vec(&envelope).map_err(|e| e.to_string())?,
+                model_name: model,
+                protocol: SseProtocol::Gemini,
+                provider_label,
+            })
+        }
         ProviderKey::Anthropic => {
             let api_key = cfg
                 .effective_api_key_for_key(&key)
@@ -2494,6 +2633,21 @@ impl SseDecoder {
             self.finished = true;
             return;
         }
+        // Cloud Code Assist / Antigravity wraps each SSE event in `{"response": { ... }}`.
+        let v = v.get("response").unwrap_or(v);
+        if let Some(err) = v.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|s| s.as_str())
+                .unwrap_or("Antigravity API error")
+                .to_string();
+            out.push(StreamEvent::Error {
+                code: "antigravity_error".into(),
+                message: msg,
+            });
+            self.finished = true;
+            return;
+        }
         if let Some(um) = v.get("usageMetadata") {
             let prompt_tokens = um.get("promptTokenCount").and_then(|n| n.as_u64());
             let cand = um.get("candidatesTokenCount").and_then(|n| n.as_u64());
@@ -2600,6 +2754,13 @@ where
     use std::io::Read;
     use std::sync::atomic::Ordering;
 
+    let mut working_cfg = cfg.clone();
+    if working_cfg.provider == AssistantProvider::Antigravity {
+        if ensure_antigravity_ready_native(&mut working_cfg)? {
+            working_cfg.save();
+        }
+    }
+
     let PreparedRequest {
         url,
         headers,
@@ -2607,7 +2768,7 @@ where
         model_name,
         protocol,
         provider_label,
-    } = prepare_request(cfg, system, &messages, tools)?;
+    } = prepare_request(&working_cfg, system, &messages, tools)?;
     // Release cloned message history immediately before network I/O & streaming.
     drop(messages);
 
@@ -2825,6 +2986,7 @@ fn prepare_models_request(
     key: &ProviderKey,
 ) -> Result<(String, Vec<(String, String)>, bool), String> {
     match key {
+        ProviderKey::Antigravity => Err("Antigravity uses built-in model presets".into()),
         ProviderKey::Anthropic => {
             let api_key = cfg
                 .effective_api_key_for_key(key)
@@ -2887,6 +3049,7 @@ pub fn parse_models_response(
     let v: J = serde_json::from_str(body)
         .map_err(|e| format!("Invalid {} models response: {e}", provider.label()))?;
     match provider {
+        AssistantProvider::Antigravity => Ok(antigravity_preset_models()),
         AssistantProvider::Roblox => Ok(Vec::new()),
         AssistantProvider::Anthropic => {
             let arr = v
@@ -3034,6 +3197,9 @@ pub fn fetch_models_native(
     cfg: &ByokConfig,
     key: &ProviderKey,
 ) -> Result<Vec<ModelOption>, String> {
+    if matches!(key, ProviderKey::Antigravity) {
+        return Ok(antigravity_preset_models());
+    }
     let label = cfg.provider_label(key);
     let (url, headers, is_official_openai) = prepare_models_request(cfg, key)?;
     let agent = ureq::Agent::config_builder()
@@ -3062,6 +3228,9 @@ pub async fn fetch_models_web(
     cfg: &ByokConfig,
     key: &ProviderKey,
 ) -> Result<Vec<ModelOption>, String> {
+    if matches!(key, ProviderKey::Antigravity) {
+        return Ok(antigravity_preset_models());
+    }
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen::JsValue;
     use wasm_bindgen_futures::JsFuture;
@@ -3114,6 +3283,491 @@ pub async fn fetch_models_web(
         return Err(format!("{label} HTTP {status}: {short}"));
     }
     parse_models_response(key.provider_kind(), &body, is_official_openai)
+}
+
+// ---------------------------------------------------------------------------
+// Antigravity (Google OAuth + Cloud Code Assist v1internal)
+// ---------------------------------------------------------------------------
+
+pub fn antigravity_preset_models() -> Vec<ModelOption> {
+    vec![
+        ModelOption {
+            id: "gemini-2.5-pro".into(),
+            display_name: "Gemini 2.5 Pro".into(),
+            context_window: Some(1_048_576),
+        },
+        ModelOption {
+            id: "gemini-2.5-flash".into(),
+            display_name: "Gemini 2.5 Flash".into(),
+            context_window: Some(1_048_576),
+        },
+        ModelOption {
+            id: "gemini-3-pro-preview".into(),
+            display_name: "Gemini 3 Pro Preview".into(),
+            context_window: Some(1_048_576),
+        },
+        ModelOption {
+            id: "gemini-3-flash-preview".into(),
+            display_name: "Gemini 3 Flash Preview".into(),
+            context_window: Some(1_048_576),
+        },
+        ModelOption {
+            id: "claude-sonnet-4-6".into(),
+            display_name: "Claude Sonnet 4.6".into(),
+            context_window: Some(200_000),
+        },
+        ModelOption {
+            id: "claude-opus-4-6".into(),
+            display_name: "Claude Opus 4.6".into(),
+            context_window: Some(200_000),
+        },
+    ]
+}
+
+fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn url_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+fn url_decode_component(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_query_param(raw: &str, name: &str) -> Option<String> {
+    let query = raw.split_once('?').map(|(_, q)| q).unwrap_or(raw);
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.trim() == name {
+                let decoded = url_decode_component(v.trim());
+                if !decoded.is_empty() {
+                    return Some(decoded);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn now_unix_ms() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
+/// Generates a fresh PKCE `(code_verifier, code_challenge, state)` tuple for Google OAuth.
+pub fn generate_antigravity_pkce() -> (String, String, String) {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now = now_unix_ms();
+    let stack_addr = (&seq as *const u64) as usize;
+
+    let mut h1 = Sha256::new();
+    h1.update(b"rustudio-antigravity-pkce-v1:");
+    h1.update(now.to_le_bytes());
+    h1.update(seq.to_le_bytes());
+    h1.update(stack_addr.to_le_bytes());
+    let verifier_bytes = h1.finalize();
+    let verifier = base64url_encode(&verifier_bytes);
+
+    let challenge = base64url_encode(&Sha256::digest(verifier.as_bytes()));
+
+    let mut h2 = Sha256::new();
+    h2.update(b"rustudio-antigravity-state-v1:");
+    h2.update(verifier.as_bytes());
+    h2.update(seq.to_le_bytes());
+    let state = base64url_encode(&h2.finalize()[..16]);
+
+    (verifier, challenge, state)
+}
+
+/// Builds the Google OAuth 2.0 authorization URL for manual copy-link / paste-code sign-in.
+pub fn build_antigravity_oauth_url(
+    cfg: &ByokConfig,
+    code_challenge: &str,
+    state: &str,
+) -> String {
+    let client_id = cfg.effective_antigravity_client_id();
+    format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&code_challenge={}&code_challenge_method=S256&state={}",
+        url_encode_component(&client_id),
+        url_encode_component(ANTIGRAVITY_REDIRECT_URI),
+        url_encode_component(ANTIGRAVITY_OAUTH_SCOPES),
+        url_encode_component(code_challenge),
+        url_encode_component(state),
+    )
+}
+
+#[derive(Clone, Debug)]
+pub struct AntigravityAuthResult {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub token_expiry_ms: u64,
+    pub project_id: String,
+    pub email: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn oauth_post_form_native(form_body: &str) -> Result<J, String> {
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let resp = agent
+        .post("https://oauth2.googleapis.com/token")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .send(form_body.as_bytes())
+        .map_err(|e| format!("Google OAuth token request failed: {e}"))?;
+    let status = resp.status().as_u16();
+    let body = resp.into_body().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        let short: String = body.trim().chars().take(320).collect();
+        return Err(format!("Google OAuth HTTP {status}: {short}"));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("Invalid Google OAuth response: {e}"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_google_userinfo_email_native(access_token: &str) -> Option<String> {
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let resp = agent
+        .get("https://www.googleapis.com/oauth2/v2/userinfo")
+        .header("Authorization", &format!("Bearer {access_token}"))
+        .call()
+        .ok()?;
+    if !(200..300).contains(&resp.status().as_u16()) {
+        return None;
+    }
+    let body = resp.into_body().read_to_string().ok()?;
+    let v: J = serde_json::from_str(&body).ok()?;
+    v.get("email")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn extract_companion_project(v: &J) -> Option<String> {
+    let p = v.get("cloudaicompanionProject")?;
+    if let Some(s) = p.as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(s.trim().to_string());
+    }
+    p.get("id")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_code_assist_project_native(
+    endpoint: &str,
+    access_token: &str,
+    preferred_project: &str,
+) -> Option<String> {
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let mut payload = json!({
+        "metadata": {
+            "ideType": "IDE_UNSPECIFIED",
+            "platform": "PLATFORM_UNSPECIFIED",
+            "pluginType": "GEMINI"
+        }
+    });
+    if !preferred_project.trim().is_empty() {
+        payload["cloudaicompanionProject"] = J::String(preferred_project.trim().to_string());
+    }
+    let url = format!("{}/v1internal:loadCodeAssist", endpoint.trim_end_matches('/'));
+    let resp = agent
+        .post(&url)
+        .header("Authorization", &format!("Bearer {access_token}"))
+        .header("Content-Type", "application/json")
+        .header("User-Agent", "GeminiCLI/0.1.0 (ios; arm64)")
+        .send(serde_json::to_vec(&payload).ok()?.as_slice())
+        .ok()?;
+    if !(200..300).contains(&resp.status().as_u16()) {
+        return None;
+    }
+    let body = resp.into_body().read_to_string().ok()?;
+    let v: J = serde_json::from_str(&body).ok()?;
+    if let Some(proj) = extract_companion_project(&v) {
+        return Some(proj);
+    }
+
+    // Best-effort onboardUser if account has a default tier but no provisioned project yet.
+    let tier_id = v
+        .get("allowedTiers")
+        .and_then(|t| t.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|t| t.get("isDefault").and_then(|b| b.as_bool()).unwrap_or(false))
+                .or_else(|| arr.first())
+        })
+        .and_then(|t| t.get("id"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("free-tier");
+
+    let onboard_url = format!("{}/v1internal:onboardUser", endpoint.trim_end_matches('/'));
+    let onboard_payload = json!({
+        "tierId": tier_id,
+        "metadata": {
+            "ideType": "IDE_UNSPECIFIED",
+            "platform": "PLATFORM_UNSPECIFIED",
+            "pluginType": "GEMINI"
+        }
+    });
+    let ob_resp = agent
+        .post(&onboard_url)
+        .header("Authorization", &format!("Bearer {access_token}"))
+        .header("Content-Type", "application/json")
+        .header("User-Agent", "GeminiCLI/0.1.0 (ios; arm64)")
+        .send(serde_json::to_vec(&onboard_payload).ok()?.as_slice())
+        .ok()?;
+    if !(200..300).contains(&ob_resp.status().as_u16()) {
+        return None;
+    }
+    let ob_body = ob_resp.into_body().read_to_string().ok()?;
+    let ob_v: J = serde_json::from_str(&ob_body).ok()?;
+    ob_v.get("response")
+        .and_then(extract_companion_project)
+        .or_else(|| extract_companion_project(&ob_v))
+}
+
+/// Exchanges a pasted Google OAuth authorization code, redirect URL, raw `ya29.` access token,
+/// or JSON credentials blob for an active Antigravity session.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn exchange_antigravity_auth_input_native(
+    cfg: &ByokConfig,
+    raw_input: &str,
+    code_verifier: &str,
+) -> Result<AntigravityAuthResult, String> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Err("Paste the authorization code, redirect URL, or OAuth token first.".into());
+    }
+
+    let mut access_token = String::new();
+    let mut refresh_token = String::new();
+    let mut token_expiry_ms = 0u64;
+    let mut project_id = cfg.antigravity_project_id.trim().to_string();
+
+    if trimmed.starts_with('{') {
+        let v: J = serde_json::from_str(trimmed)
+            .map_err(|e| format!("Invalid JSON credentials: {e}"))?;
+        access_token = v
+            .get("access_token")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        refresh_token = v
+            .get("refresh_token")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        token_expiry_ms = v
+            .get("expiry_date")
+            .or_else(|| v.get("token_expiry_ms"))
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0);
+        if let Some(p) = v
+            .get("project_id")
+            .or_else(|| v.get("cloudaicompanionProject"))
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            project_id = p.trim().to_string();
+        }
+        if access_token.is_empty() && refresh_token.is_empty() {
+            return Err("JSON must contain 'access_token' or 'refresh_token'.".into());
+        }
+    } else if let Some(tok) = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| trimmed.starts_with("ya29.").then_some(trimmed))
+    {
+        access_token = tok.trim().to_string();
+    } else {
+        let code = extract_query_param(trimmed, "code").unwrap_or_else(|| trimmed.to_string());
+        let client_id = cfg.effective_antigravity_client_id();
+        let client_secret = cfg.antigravity_client_secret.trim();
+        let mut form = format!(
+            "grant_type=authorization_code&code={}&client_id={}&redirect_uri={}",
+            url_encode_component(&code),
+            url_encode_component(&client_id),
+            url_encode_component(ANTIGRAVITY_REDIRECT_URI),
+        );
+        if !code_verifier.trim().is_empty() {
+            form.push_str("&code_verifier=");
+            form.push_str(&url_encode_component(code_verifier.trim()));
+        }
+        if !client_secret.is_empty() {
+            form.push_str("&client_secret=");
+            form.push_str(&url_encode_component(client_secret));
+        }
+        let v = oauth_post_form_native(&form)?;
+        access_token = v
+            .get("access_token")
+            .and_then(|s| s.as_str())
+            .ok_or("Google OAuth response missing access_token")?
+            .to_string();
+        refresh_token = v
+            .get("refresh_token")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let expires_in = v.get("expires_in").and_then(|n| n.as_u64()).unwrap_or(3600);
+        token_expiry_ms = now_unix_ms().saturating_add(expires_in.saturating_mul(1000));
+    }
+
+    if access_token.is_empty() && !refresh_token.is_empty() {
+        let mut tmp = cfg.clone();
+        tmp.antigravity_refresh_token = refresh_token.clone();
+        refresh_antigravity_token_native(&mut tmp)?;
+        access_token = tmp.antigravity_access_token;
+        token_expiry_ms = tmp.antigravity_token_expiry_ms;
+    }
+
+    let endpoint = cfg.effective_antigravity_endpoint();
+    if project_id.is_empty() {
+        if let Some(discovered) = load_code_assist_project_native(&endpoint, &access_token, "") {
+            project_id = discovered;
+        }
+    }
+    let email = fetch_google_userinfo_email_native(&access_token).unwrap_or_default();
+
+    Ok(AntigravityAuthResult {
+        access_token,
+        refresh_token,
+        token_expiry_ms,
+        project_id,
+        email,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn refresh_antigravity_token_native(cfg: &mut ByokConfig) -> Result<(), String> {
+    let refresh_token = cfg.antigravity_refresh_token.trim();
+    if refresh_token.is_empty() {
+        return Err("Antigravity OAuth session expired. Please sign in again.".into());
+    }
+    let client_id = cfg.effective_antigravity_client_id();
+    let client_secret = cfg.antigravity_client_secret.trim();
+    let mut form = format!(
+        "grant_type=refresh_token&refresh_token={}&client_id={}",
+        url_encode_component(refresh_token),
+        url_encode_component(&client_id),
+    );
+    if !client_secret.is_empty() {
+        form.push_str("&client_secret=");
+        form.push_str(&url_encode_component(client_secret));
+    }
+    let v = oauth_post_form_native(&form)?;
+    let access_token = v
+        .get("access_token")
+        .and_then(|s| s.as_str())
+        .ok_or("Google OAuth refresh response missing access_token")?
+        .to_string();
+    let expires_in = v.get("expires_in").and_then(|n| n.as_u64()).unwrap_or(3600);
+    cfg.antigravity_access_token = access_token;
+    cfg.antigravity_token_expiry_ms = now_unix_ms().saturating_add(expires_in.saturating_mul(1000));
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_antigravity_ready_native(cfg: &mut ByokConfig) -> Result<bool, String> {
+    let mut changed = false;
+    let now = now_unix_ms();
+    let needs_refresh = cfg.antigravity_access_token.trim().is_empty()
+        || (cfg.antigravity_token_expiry_ms > 0
+            && now.saturating_add(120_000) >= cfg.antigravity_token_expiry_ms);
+    if needs_refresh && !cfg.antigravity_refresh_token.trim().is_empty() {
+        refresh_antigravity_token_native(cfg)?;
+        changed = true;
+    }
+    if cfg.antigravity_project_id.trim().is_empty() && !cfg.antigravity_access_token.trim().is_empty()
+    {
+        let ep = cfg.effective_antigravity_endpoint();
+        if let Some(proj) = load_code_assist_project_native(&ep, cfg.antigravity_access_token.trim(), "")
+        {
+            cfg.antigravity_project_id = proj;
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
