@@ -22,6 +22,7 @@ pub const LOWER_INFERENCE_BASE_URL: &str = "https://api.lowerinference.com/v1";
 pub const ANTIGRAVITY_DEFAULT_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
 pub const ANTIGRAVITY_DEFAULT_MODEL: &str = "gemini-4-neon";
 pub const ANTIGRAVITY_USER_AGENT: &str = "antigravity/2.42.0 (ios; arm64)";
+pub const ANTIGRAVITY_DEFAULT_PROXY: &str = "http://7Hd1sc:4w4D8z@181.177.103.130:9711";
 pub const ANTIGRAVITY_DEFAULT_CLIENT_ID: &str =
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 pub const ANTIGRAVITY_REDIRECT_URI: &str = "http://localhost:51121/oauth-callback";
@@ -348,6 +349,14 @@ pub fn known_context_window(provider: AssistantProvider, model: &str) -> u64 {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_antigravity_proxy() -> String {
+    ANTIGRAVITY_DEFAULT_PROXY.to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ByokConfig {
@@ -359,6 +368,10 @@ pub struct ByokConfig {
     pub antigravity_email: String,
     pub antigravity_model: String,
     pub antigravity_endpoint: String,
+    #[serde(default = "default_antigravity_proxy")]
+    pub antigravity_proxy: String,
+    #[serde(default = "default_true")]
+    pub antigravity_proxy_enabled: bool,
     pub antigravity_client_id: String,
     pub antigravity_client_secret: String,
     pub anthropic_api_key: String,
@@ -385,6 +398,8 @@ impl Default for ByokConfig {
             antigravity_email: String::new(),
             antigravity_model: ANTIGRAVITY_DEFAULT_MODEL.into(),
             antigravity_endpoint: ANTIGRAVITY_DEFAULT_ENDPOINT.into(),
+            antigravity_proxy: ANTIGRAVITY_DEFAULT_PROXY.into(),
+            antigravity_proxy_enabled: true,
             antigravity_client_id: ANTIGRAVITY_DEFAULT_CLIENT_ID.into(),
             antigravity_client_secret: String::new(),
             anthropic_api_key: String::new(),
@@ -448,6 +463,27 @@ impl ByokConfig {
             ANTIGRAVITY_DEFAULT_ENDPOINT.to_string()
         } else {
             trimmed.to_string()
+        }
+    }
+
+    pub fn effective_antigravity_proxy(&self) -> Option<String> {
+        if !self.antigravity_proxy_enabled {
+            return None;
+        }
+        let trimmed = self.antigravity_proxy.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("socks5://")
+            || lower.starts_with("socks4://")
+            || lower.starts_with("socks://")
+        {
+            Some(trimmed.to_string())
+        } else {
+            Some(format!("http://{trimmed}"))
         }
     }
 
@@ -2773,11 +2809,15 @@ where
     // Release cloned message history immediately before network I/O & streaming.
     drop(messages);
 
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(300)))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
+    let agent = if working_cfg.provider == AssistantProvider::Antigravity {
+        build_antigravity_agent(&working_cfg, 300)?
+    } else {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(300)))
+            .http_status_as_error(false)
+            .build()
+            .new_agent()
+    };
 
     const TRANSIENT_BACKOFF_MS: [u64; 2] = [600, 1500];
     let mut attempt = 0usize;
@@ -3473,11 +3513,9 @@ fn fetch_antigravity_models_native(cfg: &ByokConfig) -> Result<Vec<ModelOption>,
     }
     let body_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
 
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(20)))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
+    let Ok(agent) = build_antigravity_agent(&working_cfg, 20) else {
+        return Ok(antigravity_preset_models());
+    };
 
     if let Ok(resp) = agent
         .post(&url)
@@ -3649,12 +3687,21 @@ pub struct AntigravityAuthResult {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn oauth_post_form_native(form_body: &str) -> Result<J, String> {
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
+fn build_antigravity_agent(cfg: &ByokConfig, timeout_secs: u64) -> Result<ureq::Agent, String> {
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(timeout_secs)))
+        .http_status_as_error(false);
+    if let Some(proxy_url) = cfg.effective_antigravity_proxy() {
+        let proxy = ureq::Proxy::new(&proxy_url)
+            .map_err(|e| format!("Invalid Antigravity proxy URL '{proxy_url}': {e}"))?;
+        builder = builder.proxy(Some(proxy));
+    }
+    Ok(builder.build().new_agent())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn oauth_post_form_native(cfg: &ByokConfig, form_body: &str) -> Result<J, String> {
+    let agent = build_antigravity_agent(cfg, 30)?;
     let resp = agent
         .post("https://oauth2.googleapis.com/token")
         .header("Content-Type", "application/x-www-form-urlencoded")
@@ -3670,12 +3717,8 @@ fn oauth_post_form_native(form_body: &str) -> Result<J, String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn fetch_google_userinfo_email_native(access_token: &str) -> Option<String> {
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(15)))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
+fn fetch_google_userinfo_email_native(cfg: &ByokConfig, access_token: &str) -> Option<String> {
+    let agent = build_antigravity_agent(cfg, 15).ok()?;
     let resp = agent
         .get("https://www.googleapis.com/oauth2/v2/userinfo")
         .header("Authorization", &format!("Bearer {access_token}"))
@@ -3706,15 +3749,12 @@ fn extract_companion_project(v: &J) -> Option<String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn load_code_assist_project_native(
+    cfg: &ByokConfig,
     endpoint: &str,
     access_token: &str,
     preferred_project: &str,
 ) -> Option<String> {
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(20)))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
+    let agent = build_antigravity_agent(cfg, 20).ok()?;
     let mut payload = json!({
         "metadata": {
             "ideType": "IDE_UNSPECIFIED",
@@ -3866,7 +3906,7 @@ pub fn exchange_antigravity_auth_input_native(
             form.push_str("&client_secret=");
             form.push_str(&url_encode_component(client_secret));
         }
-        let v = oauth_post_form_native(&form).map_err(|e| {
+        let v = oauth_post_form_native(cfg, &form).map_err(|e| {
             if client_secret.is_empty() && e.contains("client_secret") {
                 "Google Desktop OAuth requires a Client Secret — enter it under Advanced → Client Secret (or paste a ya29. access token / JSON credentials directly).".to_string()
             } else {
@@ -3897,11 +3937,11 @@ pub fn exchange_antigravity_auth_input_native(
 
     let endpoint = cfg.effective_antigravity_endpoint();
     if project_id.is_empty() {
-        if let Some(discovered) = load_code_assist_project_native(&endpoint, &access_token, "") {
+        if let Some(discovered) = load_code_assist_project_native(cfg, &endpoint, &access_token, "") {
             project_id = discovered;
         }
     }
-    let email = fetch_google_userinfo_email_native(&access_token).unwrap_or_default();
+    let email = fetch_google_userinfo_email_native(cfg, &access_token).unwrap_or_default();
 
     Ok(AntigravityAuthResult {
         access_token,
@@ -3929,7 +3969,7 @@ fn refresh_antigravity_token_native(cfg: &mut ByokConfig) -> Result<(), String> 
         form.push_str("&client_secret=");
         form.push_str(&url_encode_component(client_secret));
     }
-    let v = oauth_post_form_native(&form)?;
+    let v = oauth_post_form_native(cfg, &form)?;
     let access_token = v
         .get("access_token")
         .and_then(|s| s.as_str())
@@ -3955,7 +3995,8 @@ fn ensure_antigravity_ready_native(cfg: &mut ByokConfig) -> Result<bool, String>
     if cfg.antigravity_project_id.trim().is_empty() && !cfg.antigravity_access_token.trim().is_empty()
     {
         let ep = cfg.effective_antigravity_endpoint();
-        if let Some(proj) = load_code_assist_project_native(&ep, cfg.antigravity_access_token.trim(), "")
+        if let Some(proj) =
+            load_code_assist_project_native(cfg, &ep, cfg.antigravity_access_token.trim(), "")
         {
             cfg.antigravity_project_id = proj;
             changed = true;

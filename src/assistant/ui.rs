@@ -1986,9 +1986,9 @@ impl Editor {
 
                 ui.add_space(6.0);
                 let adv_label = if self.assistant.antigravity_advanced_open {
-                    "▾ Advanced (Endpoint / Project / Client ID)"
+                    "▾ Advanced (Endpoint / Proxy / Project / Client ID)"
                 } else {
-                    "▸ Advanced (Endpoint / Project / Client ID)"
+                    "▸ Advanced (Endpoint / Proxy / Project / Client ID)"
                 };
                 if ui
                     .add(
@@ -2017,6 +2017,43 @@ impl Editor {
                     );
                     if ep_resp.changed() || ep_ed {
                         changed = true;
+                    }
+
+                    ui.add_space(4.0);
+                    if ui
+                        .checkbox(
+                            &mut self.assistant.byok.antigravity_proxy_enabled,
+                            RichText::new("Use HTTP proxy (bypass region 400)")
+                                .size(10.5)
+                                .color(text_primary()),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if self.assistant.byok.antigravity_proxy_enabled {
+                        ui.label(
+                            RichText::new("HTTP Proxy (user:pass@host:port)")
+                                .size(10.0)
+                                .color(text_muted()),
+                        );
+                        let px_resp = ui.add_sized(
+                            Vec2::new(inner_w, 24.0),
+                            egui::TextEdit::singleline(
+                                &mut self.assistant.byok.antigravity_proxy,
+                            )
+                            .hint_text(super::byok::ANTIGRAVITY_DEFAULT_PROXY),
+                        );
+                        let px_ed = assistant_text_edit_long_press_menu(
+                            ui,
+                            &px_resp,
+                            &mut self.assistant.byok.antigravity_proxy,
+                            true,
+                            false,
+                        );
+                        if px_resp.changed() || px_ed {
+                            changed = true;
+                        }
                     }
 
                     ui.add_space(4.0);
