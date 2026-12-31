@@ -1909,9 +1909,9 @@ impl Editor {
 
         let mut refresh_clicked = false;
         Frame::new()
-            .fill(theme::surface())
+            .fill(theme::panel())
             .inner_margin(Margin::symmetric(12, 4))
-            .stroke(Stroke::new(1.0, theme::border_subtle()))
+            .stroke(Stroke::new(1.0, theme::divider()))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
