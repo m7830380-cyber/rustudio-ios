@@ -19,10 +19,10 @@ use rustudio_account::assistant::{
 pub const LOWER_INFERENCE_REFERRAL_URL: &str = "https://lowerinference.com/r/gse3zysh";
 pub const LOWER_INFERENCE_BASE_URL: &str = "https://api.lowerinference.com/v1";
 
-pub const ANTIGRAVITY_DEFAULT_ENDPOINT: &str = "https://daily-cloudcode-pa.sandbox.googleapis.com";
+pub const ANTIGRAVITY_DEFAULT_ENDPOINT: &str = "https://daily-cloudcode-pa.googleapis.com";
 pub const ANTIGRAVITY_LEGACY_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
+pub const ANTIGRAVITY_SANDBOX_ENDPOINT: &str = "https://daily-cloudcode-pa.sandbox.googleapis.com";
 pub const ANTIGRAVITY_FALLBACK_ENDPOINTS: &[&str] = &[
-    "https://daily-cloudcode-pa.sandbox.googleapis.com",
     "https://daily-cloudcode-pa.googleapis.com",
     "https://cloudcode-pa.googleapis.com",
 ];
@@ -468,7 +468,10 @@ impl ByokConfig {
 
     pub fn effective_antigravity_endpoint(&self) -> String {
         let trimmed = self.antigravity_endpoint.trim().trim_end_matches('/');
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(ANTIGRAVITY_LEGACY_ENDPOINT) {
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case(ANTIGRAVITY_LEGACY_ENDPOINT)
+            || trimmed.eq_ignore_ascii_case(ANTIGRAVITY_SANDBOX_ENDPOINT)
+        {
             ANTIGRAVITY_DEFAULT_ENDPOINT.to_string()
         } else {
             trimmed.to_string()
@@ -1639,7 +1642,14 @@ fn build_gemini_body(
     }
     if effort != ReasoningEffort::Auto {
         let m_lc = model.trim().to_ascii_lowercase();
-        let thinking_cfg = if m_lc.contains("gemini-3") {
+        let thinking_cfg = if m_lc.contains("gemini-3")
+            || m_lc.contains("gemini-4")
+            || m_lc.contains("neon")
+            || m_lc.contains("helium")
+            || m_lc.contains("carbon")
+            || m_lc.contains("hydrogen")
+            || m_lc.contains("argon")
+        {
             match effort {
                 ReasoningEffort::Off => json!({ "thinkingLevel": "MINIMAL" }),
                 ReasoningEffort::Low => json!({ "thinkingLevel": "LOW", "includeThoughts": true }),
@@ -2857,7 +2867,7 @@ where
         }
         let err_body = resp.into_body().read_to_string().unwrap_or_default();
         if working_cfg.provider == AssistantProvider::Antigravity
-            && matches!(status, 429 | 503 | 529)
+            && matches!(status, 403 | 429 | 503 | 529)
         {
             if let Some(idx) = fallback_idx {
                 if let Some(next_ep) = ANTIGRAVITY_FALLBACK_ENDPOINTS.get(idx + 1) {
@@ -3408,9 +3418,7 @@ pub fn antigravity_preset_models() -> Vec<ModelOption> {
 }
 
 fn should_skip_antigravity_model(id: &str, info: &J) -> bool {
-    if info.get("disabled").and_then(|b| b.as_bool()).unwrap_or(false)
-        || info.get("isInternal").and_then(|b| b.as_bool()).unwrap_or(false)
-    {
+    if info.get("disabled").and_then(|b| b.as_bool()).unwrap_or(false) {
         return true;
     }
     let lc = id.to_ascii_lowercase();
@@ -3427,21 +3435,21 @@ fn should_skip_antigravity_model(id: &str, info: &J) -> bool {
     SKIP.iter().any(|k| lc.contains(k))
 }
 
-fn antigravity_model_rank(id: &str) -> u8 {
-    let lc = id.to_ascii_lowercase();
+fn antigravity_model_rank(id: &str, display_name: &str) -> u8 {
+    let lc = format!("{} {}", id.to_ascii_lowercase(), display_name.to_ascii_lowercase());
     if lc.contains("neon") {
         0
     } else if lc.contains("helium") {
         1
     } else if lc.contains("carbon") {
         2
-    } else if lc.contains("hydrogen") {
+    } else if lc.contains("hydrogen") && !lc.contains("sonar") && !lc.contains("sonsr") {
         3
-    } else if lc.contains("opus") {
-        4
-    } else if lc.contains("sonnet") {
-        5
     } else if lc.contains("argon") {
+        4
+    } else if lc.contains("opus") {
+        5
+    } else if lc.contains("sonnet") {
         6
     } else if lc.contains("gemini") {
         7
@@ -3513,8 +3521,9 @@ fn parse_antigravity_models_json(v: &J) -> Vec<ModelOption> {
     }
 
     out.sort_by(|a, b| {
-        antigravity_model_rank(&a.id)
-            .cmp(&antigravity_model_rank(&b.id))
+        antigravity_model_rank(&a.id, &a.display_name)
+            .cmp(&antigravity_model_rank(&b.id, &b.display_name))
+            .then_with(|| a.display_name.cmp(&b.display_name))
             .then_with(|| a.id.cmp(&b.id))
     });
     out
