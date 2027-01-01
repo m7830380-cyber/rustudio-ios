@@ -24,9 +24,17 @@ pub struct Skill {
 }
 
 /// The folder skills are read from.
+/// On iOS, uses `<AppContainer>/Documents/Skills` (`On My iPhone -> Rustudio -> Skills`)
+/// so users can drop `SKILL.md` folders or `.md` files directly via the Files app.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dir() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|d| d.join("rustudio").join("skills"))
+    if cfg!(target_os = "ios") {
+        let p = super::shell::documents_root_dir().join("Skills");
+        let _ = std::fs::create_dir_all(&p);
+        Some(p)
+    } else {
+        dirs::data_local_dir().map(|d| d.join("rustudio").join("skills"))
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -142,8 +150,9 @@ fn escape_xml(s: &str) -> String {
     out
 }
 
-/// Every skill in `root`, sorted by name. A folder without a readable
-/// `SKILL.md`, or whose name is not a valid skill name, is skipped.
+/// Every skill in `root`, sorted by name.
+/// Supports both `<root>/<name>/SKILL.md` (Agent Skills layout) and flat
+/// `<root>/<name>.md` files (convenient in the iOS Files app).
 pub fn list_in(root: &Path) -> Vec<Skill> {
     let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
@@ -151,17 +160,88 @@ pub fn list_in(root: &Path) -> Vec<Skill> {
     let mut out: Vec<Skill> = entries
         .flatten()
         .filter_map(|e| {
-            let path = e.path().join("SKILL.md");
+            let entry_path = e.path();
+            let (path, fallback_name) = if entry_path.is_dir() {
+                let p = entry_path.join("SKILL.md");
+                let folder = e.file_name().to_string_lossy().into_owned();
+                (p, folder)
+            } else if entry_path.is_file() {
+                let ext_ok = entry_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("md"));
+                if !ext_ok {
+                    return None;
+                }
+                let stem = entry_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                (entry_path, stem)
+            } else {
+                return None;
+            };
             let text = std::fs::read_to_string(&path).ok()?;
-            let folder = e.file_name().to_string_lossy().into_owned();
             let (name, description, _) = parse(&text);
-            let name = name.filter(|n| valid_name(n)).unwrap_or(folder);
+            let name = name.filter(|n| valid_name(n)).unwrap_or(fallback_name);
             valid_name(&name).then(|| Skill { name, description: description.unwrap_or_default(), path })
         })
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out.dedup_by(|a, b| a.name == b.name);
     out
+}
+
+const MAX_GEMINI_MD_BYTES: usize = 32 * 1024;
+
+/// Candidate locations for user `GEMINI.md` instruction files (loaded live on every turn).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn gemini_md_candidates() -> Vec<(String, PathBuf)> {
+    let docs = super::shell::documents_root_dir();
+    let ws = super::shell::workspace_root_dir();
+    vec![
+        ("Rustudio/GEMINI.md".into(), docs.join("GEMINI.md")),
+        ("Rustudio/.gemini/GEMINI.md".into(), docs.join(".gemini").join("GEMINI.md")),
+        ("Rustudio/Workspace/GEMINI.md".into(), ws.join("GEMINI.md")),
+        ("Rustudio/Workspace/.gemini/GEMINI.md".into(), ws.join(".gemini").join("GEMINI.md")),
+    ]
+}
+
+/// Reads all existing non-empty `GEMINI.md` files from Rustudio Documents & Workspace.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_gemini_md_files() -> Vec<(String, String)> {
+    let mut seen = BTreeSet::new();
+    let mut loaded = Vec::new();
+    for (label, path) in gemini_md_candidates() {
+        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen.insert(canon) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let content = if trimmed.len() > MAX_GEMINI_MD_BYTES {
+            let mut end = MAX_GEMINI_MD_BYTES;
+            while end > 0 && !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}\n\n[GEMINI.md truncated at {MAX_GEMINI_MD_BYTES} bytes]", &trimmed[..end])
+        } else {
+            trimmed.to_string()
+        };
+        loaded.push((label, content));
+    }
+    loaded
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn load_gemini_md_files() -> Vec<(String, String)> {
+    Vec::new()
 }
 
 pub fn list() -> Vec<Skill> {

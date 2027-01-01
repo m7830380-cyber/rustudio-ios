@@ -68,10 +68,17 @@ pub(crate) enum ToolExec {
         strip_html: Option<bool>,
         max_chars: usize,
     },
-    /// Runs a command or lifecycle action (`start`/`exec`/`stop`/`status`) in the native Workspace mini-shell.
+    /// Runs a command or lifecycle action (`start`/`exec`/`stop`/`status`) in the native Workspace mini-shell
+    /// or native jailbreak/host POSIX shell.
     BgShell {
         action: String,
         command: Option<String>,
+        mode: Option<String>,
+    },
+    /// Calls a tool exposed by a connected external HTTP/SSE MCP server.
+    BgExternalMcp {
+        exposed_name: String,
+        args: J,
     },
     /// Pauses for the user to answer interactive questions in the chat panel.
     AwaitUserQuestions { questions: Vec<AskQuestion> },
@@ -119,7 +126,11 @@ pub fn is_mutating_tool(name: &str) -> bool {
 /// Returns the full tool suite for BYOK providers: every available Rustudio MCP tool
 /// (filtered to read-only in Plan mode), plus Assistant-native planning, Q&A, `multi_edit`,
 /// and (when signed in to Roblox) Creator Store asset search/insert.
-pub fn byok_tool_definitions(plan_mode: bool, has_roblox_session: bool) -> Vec<ToolDefinition> {
+pub fn byok_tool_definitions(
+    plan_mode: bool,
+    has_roblox_session: bool,
+    ext_mcp_tools: &[ToolDefinition],
+) -> Vec<ToolDefinition> {
     let mut tools = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
@@ -172,6 +183,13 @@ pub fn byok_tool_definitions(plan_mode: bool, has_roblox_session: bool) -> Vec<T
         }
     }
 
+    // Add tools discovered from connected external HTTP/SSE MCP servers.
+    for ext in ext_mcp_tools {
+        if seen.insert(ext.name.clone()) {
+            tools.push(ext.clone());
+        }
+    }
+
     tools
 }
 
@@ -208,18 +226,23 @@ fn extra_agent_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "shell".into(),
-            description: "Operate the built-in native ARM64 mini-shell inside Rustudio's user-visible Workspace folder (iOS Files app: On My iPhone -> Rustudio -> Workspace, mapped to /workspace; sibling Rustudio folders at /documents). You can start/stop the shell on demand, or pass action='exec' (auto-starts if stopped) to run shell commands with pipes (|), redirects (>, >>), and chaining (&&, ||, ;). Supports: ls, cd, pwd, tree, cat, head, tail, wc, mkdir, rm, cp, mv, touch, stat, find, grep, sort, uniq, echo, env, export, base64, sha256sum, blake3sum, file, peinfo (Windows PE/EXE headers, sections, imports, exports), strings (-n, -u UTF-16LE, -t x), xxd/hexdump (-s, -l), entropy, and curl (-X, -H, -d, -i, -I, -o).".into(),
+            description: "Operate the Workspace shell inside Rustudio's user-visible Workspace folder (iOS Files app: On My iPhone -> Rustudio -> Workspace, mapped to /workspace; sibling Rustudio folders at /documents). Supports BOTH the built-in native ARM64 Rust mini-shell (ls, cd, pwd, tree, cat, head, tail, wc, mkdir, rm, cp, mv, touch, stat, find, grep, sort, uniq, echo, env, export, base64, sha256sum, blake3sum, file, peinfo, strings, xxd/hexdump, entropy, curl) AND optional native jailbreak/host POSIX shell mode (/var/jb/bin/sh or /bin/sh with Procursus tools like python3, rizin, radare2, git, objdump when enabled). You can start/stop on demand or pass action='exec' (auto-starts).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
                         "enum": ["exec", "start", "stop", "status"],
-                        "description": "Shell action: 'exec' runs a command (auto-starts session), 'start' initializes/resets session, 'stop' shuts down session and clears state, 'status' inspects current session and workspace path."
+                        "description": "Shell action: 'exec' runs a command (auto-starts session), 'start' initializes/resets session, 'stop' shuts down session and clears state, 'status' inspects current session, mode, and workspace path."
                     },
                     "command": {
                         "type": "string",
-                        "description": "Shell command line to execute when action is 'exec' (e.g. 'ls -la', 'peinfo sample.exe', 'strings -n 6 sample.exe | grep -i http', 'curl -s https://example.com -o page.html')."
+                        "description": "Shell command line to execute when action is 'exec' (e.g. 'ls -la', 'peinfo sample.exe', 'strings -n 6 sample.exe | grep -i http', 'python3 -c ...')."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["auto", "host", "builtin"],
+                        "description": "Optional override: 'auto' uses the user's configured setting, 'host' forces native jailbreak/POSIX shell (with builtin fallback), 'builtin' forces the built-in ARM64 Rust mini-shell."
                     }
                 },
                 "required": ["action"]
@@ -618,6 +641,17 @@ pub(crate) fn execute_tool(ed: &mut Editor, ctx: &egui::Context, name: &str, arg
                         timeout_secs: limit.as_secs().max(20),
                         is_screenshot,
                     },
+                }
+            } else if ed
+                .assistant
+                .ext_mcp
+                .lock()
+                .ok()
+                .is_some_and(|reg| reg.has_tool(other))
+            {
+                ToolExec::BgExternalMcp {
+                    exposed_name: other.to_string(),
+                    args: args.clone(),
                 }
             } else {
                 ToolExec::err(format!("Unsupported tool '{other}' in Rustudio Assistant."))
@@ -1269,10 +1303,15 @@ fn exec_shell(args: &J) -> ToolExec {
         .trim()
         .to_ascii_lowercase();
     let command = str_arg(args, &["command", "cmd"]).map(str::to_string);
+    let mode = str_arg(args, &["mode"]).map(str::to_string);
     if action == "exec" && command.as_deref().map(str::trim).unwrap_or("").is_empty() {
         return ToolExec::err("Error: 'command' is required when action is 'exec'.");
     }
-    ToolExec::BgShell { action, command }
+    ToolExec::BgShell {
+        action,
+        command,
+        mode,
+    }
 }
 
 fn exec_insert_asset(args: &J) -> ToolExec {

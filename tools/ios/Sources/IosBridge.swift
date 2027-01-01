@@ -1659,7 +1659,7 @@ private final class RustudioIosBridge: NSObject {
             // iOS Files hides an app's "On My iPhone/iPad > Rustudio" folder while
             // `Documents/` is empty. Pre-create user-facing subfolders so the
             // Rustudio folder appears in Files immediately on first launch.
-            for folder in ["Projects", "Workspace", "Screenshots", "Addons", "Plugins", "AutoSaves", "Logs"] {
+            for folder in ["Projects", "Workspace", "Skills", "Screenshots", "Addons", "Plugins", "AutoSaves", "Logs"] {
                 try? fm.createDirectory(
                     at: docs.appendingPathComponent(folder, isDirectory: true),
                     withIntermediateDirectories: true

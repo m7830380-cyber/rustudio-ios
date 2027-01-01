@@ -2323,6 +2323,268 @@ impl Editor {
         changed
     }
 
+    fn assistant_workspace_and_mcp_card_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+
+        Frame::new()
+            .fill(composer_bg())
+            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(1.0, border_subtle()))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                let inner_w = ui.available_width().max(140.0);
+                ui.set_width(inner_w);
+
+                // --- 1. Workspace Shell (Jailbreak / Host Shell Mode) ---
+                ui.label(
+                    RichText::new("Workspace Shell & Jailbreak Mode")
+                        .size(12.0)
+                        .strong()
+                        .color(text_bright()),
+                );
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.assistant.byok.shell_use_host_shell,
+                        RichText::new("Use native jailbreak / host shell (/var/jb/bin/sh)")
+                            .size(11.0)
+                            .color(text_bright()),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                let detected_shell = super::shell::detect_host_shell(&self.assistant.byok.shell_host_path);
+                let shell_hint = if self.assistant.byok.shell_use_host_shell {
+                    match detected_shell {
+                        Some(bin) => format!("Active: {bin} (Procursus/POSIX + built-in fallback)"),
+                        None => "No host shell binary found — will fall back to built-in ARM64 mini-shell".into(),
+                    }
+                } else {
+                    "Active: built-in ARM64 Rust mini-shell (/workspace -> Files/Rustudio/Workspace)".into()
+                };
+                ui.label(RichText::new(shell_hint).size(10.0).color(text_muted()));
+
+                if self.assistant.byok.shell_use_host_shell {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Host shell binary (empty = auto-detect)")
+                            .size(10.0)
+                            .color(text_muted()),
+                    );
+                    let sh_resp = ui.add_sized(
+                        Vec2::new(inner_w, 24.0),
+                        egui::TextEdit::singleline(&mut self.assistant.byok.shell_host_path)
+                            .hint_text("/var/jb/usr/bin/bash"),
+                    );
+                    let sh_ed = assistant_text_edit_long_press_menu(
+                        ui,
+                        &sh_resp,
+                        &mut self.assistant.byok.shell_host_path,
+                        true,
+                        false,
+                    );
+                    if sh_resp.changed() || sh_ed {
+                        changed = true;
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // --- 2. External MCP Servers (HTTP / SSE) ---
+                let is_refreshing = self
+                    .assistant
+                    .ext_mcp_refreshing
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let total_ext_tools = self
+                    .assistant
+                    .ext_mcp
+                    .lock()
+                    .map(|r| r.total_tools())
+                    .unwrap_or(0);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("External MCP Servers ({total_ext_tools} tools)"))
+                            .size(12.0)
+                            .strong()
+                            .color(text_bright()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let refresh_lbl = if is_refreshing { "Connecting…" } else { "Connect" };
+                        if pill_button(
+                            ui,
+                            refresh_lbl,
+                            theme::accent(),
+                            theme::text_on(theme::accent()),
+                        )
+                        .clicked()
+                            && !is_refreshing
+                        {
+                            self.assistant.byok.save();
+                            self.assistant.refresh_external_mcp_servers();
+                        }
+                        ui.add_space(4.0);
+                        if pill_button(ui, "+ Add", pill_bg(), text_bright()).clicked() {
+                            let idx = self.assistant.byok.external_mcp_servers.len() + 1;
+                            self.assistant.byok.external_mcp_servers.push(
+                                super::ext_mcp::ExternalMcpServer {
+                                    id: format!("mcp-{idx}-{}", super::now_ms()),
+                                    name: format!("mcp{idx}"),
+                                    url: "http://127.0.0.1:8080/mcp".into(),
+                                    bearer_token: String::new(),
+                                    enabled: true,
+                                },
+                            );
+                            changed = true;
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new("Connect Streamable HTTP / SSE MCP servers (local 127.0.0.1 or remote REA).")
+                        .size(10.0)
+                        .color(text_muted()),
+                );
+
+                let status_map: std::collections::HashMap<String, (bool, String)> = self
+                    .assistant
+                    .ext_mcp
+                    .lock()
+                    .map(|r| {
+                        r.servers
+                            .iter()
+                            .map(|(k, v)| (k.clone(), (v.connected, v.status.clone())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let mut remove_idx: Option<usize> = None;
+                for (i, srv) in self.assistant.byok.external_mcp_servers.iter_mut().enumerate() {
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(pill_bg())
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            let sub_w = ui.available_width().max(120.0);
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut srv.enabled, "").changed() {
+                                    changed = true;
+                                }
+                                let name_resp = ui.add_sized(
+                                    Vec2::new((sub_w - 90.0).max(70.0), 22.0),
+                                    egui::TextEdit::singleline(&mut srv.name)
+                                        .hint_text("Name (e.g. rea)"),
+                                );
+                                if name_resp.changed() {
+                                    changed = true;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if pill_button(ui, "Remove", composer_bg(), theme::error()).clicked() {
+                                        remove_idx = Some(i);
+                                    }
+                                });
+                            });
+                            ui.add_space(3.0);
+                            let url_resp = ui.add_sized(
+                                Vec2::new(sub_w, 22.0),
+                                egui::TextEdit::singleline(&mut srv.url)
+                                    .hint_text("http://127.0.0.1:8080/mcp"),
+                            );
+                            let url_ed = assistant_text_edit_long_press_menu(
+                                ui,
+                                &url_resp,
+                                &mut srv.url,
+                                true,
+                                false,
+                            );
+                            if url_resp.changed() || url_ed {
+                                changed = true;
+                            }
+                            ui.add_space(3.0);
+                            let tok_resp = ui.add_sized(
+                                Vec2::new(sub_w, 22.0),
+                                egui::TextEdit::singleline(&mut srv.bearer_token)
+                                    .password(true)
+                                    .hint_text("Optional Bearer token"),
+                            );
+                            let tok_ed = assistant_text_edit_long_press_menu(
+                                ui,
+                                &tok_resp,
+                                &mut srv.bearer_token,
+                                true,
+                                true,
+                            );
+                            if tok_resp.changed() || tok_ed {
+                                changed = true;
+                            }
+                            if let Some((ok, st)) = status_map.get(&srv.id) {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(st)
+                                        .size(10.0)
+                                        .color(if *ok { theme::success() } else { theme::error() }),
+                                );
+                            }
+                        });
+                }
+                if let Some(idx) = remove_idx {
+                    self.assistant.byok.external_mcp_servers.remove(idx);
+                    changed = true;
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // --- 3. Skills & GEMINI.md ---
+                let gemini_files = super::skills::load_gemini_md_files();
+                let skill_count = self.assistant.skills_cache.len();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Skills & GEMINI.md")
+                            .size(12.0)
+                            .strong()
+                            .color(text_bright()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if pill_button(ui, "Reload", pill_bg(), text_bright()).clicked() {
+                            self.assistant.refresh_skills_cache();
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "Skills: {skill_count} found in Files -> On My iPhone -> Rustudio -> Skills (<name>/SKILL.md or <name>.md)"
+                    ))
+                    .size(10.0)
+                    .color(text_muted()),
+                );
+                if gemini_files.is_empty() {
+                    ui.label(
+                        RichText::new("GEMINI.md: not found (create Rustudio/GEMINI.md or Rustudio/Workspace/GEMINI.md in Files app)")
+                            .size(10.0)
+                            .color(text_faint()),
+                    );
+                } else {
+                    let summary = gemini_files
+                        .iter()
+                        .map(|(src, body)| format!("{src} ({} B)", body.len()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ui.label(
+                        RichText::new(format!("GEMINI.md loaded: {summary}"))
+                            .size(10.0)
+                            .color(theme::success()),
+                    );
+                }
+            });
+
+        changed
+    }
+
     fn assistant_settings_ui(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         let mut refresh_now = false;
@@ -2371,6 +2633,11 @@ impl Editor {
                         ui.add_space(12.0);
 
                         if self.antigravity_oauth_card_ui(ui) {
+                            changed = true;
+                        }
+                        ui.add_space(10.0);
+
+                        if self.assistant_workspace_and_mcp_card_ui(ui) {
                             changed = true;
                         }
                         ui.add_space(10.0);
@@ -5186,6 +5453,10 @@ fn tool_human_title(tc: &ToolCallRecord) -> String {
             Some(n) => format!("{} skill: {n}", if running { "Loading" } else { "Loaded" }),
             None => "Loaded skill".into(),
         },
+        other if other.starts_with("ext_") => {
+            let pretty = other.trim_start_matches("ext_").replace("__", " / ");
+            format!("{} MCP {pretty}", if running { "Calling" } else { "Called" })
+        }
         "generate_procedural_model" => {
             if running && !tc.output_preview.is_empty() {
                 tc.output_preview.clone()

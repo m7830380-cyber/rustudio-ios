@@ -25,6 +25,12 @@ pub struct MiniShellSession {
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
     pub command_count: u64,
+    /// When true (e.g. on jailbroken/TrollStore iOS or desktop), executes commands through
+    /// the native host shell (`/var/jb/bin/sh` or `/bin/sh`) with automatic fallback to the
+    /// built-in ARM64 Rust mini-shell if spawning is unavailable.
+    pub use_host_shell: bool,
+    /// Optional explicit path to the host shell binary (auto-detected when empty).
+    pub host_shell_path: String,
 }
 
 impl Default for MiniShellSession {
@@ -36,8 +42,57 @@ impl Default for MiniShellSession {
             root,
             env: BTreeMap::new(),
             command_count: 0,
+            use_host_shell: false,
+            host_shell_path: String::new(),
         }
     }
+}
+
+/// Returns the user-visible Rustudio Documents root directory:
+/// `<AppContainer>/Documents` on iOS (`On My iPhone -> Rustudio`),
+/// `~/Documents/Rustudio` on desktop.
+pub fn documents_root_dir() -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let base = if cfg!(target_os = "ios") {
+            dirs::document_dir()
+                .or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
+                .unwrap_or_else(|| PathBuf::from("."))
+        } else {
+            dirs::document_dir()
+                .or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("Rustudio")
+        };
+        let _ = fs::create_dir_all(&base);
+        fs::canonicalize(&base).unwrap_or(base)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        PathBuf::from("/documents")
+    }
+}
+
+/// Auto-detects a native POSIX/Procursus shell binary (for jailbroken/TrollStore iOS or desktop).
+pub fn detect_host_shell(override_path: &str) -> Option<String> {
+    let trimmed = override_path.trim();
+    if !trimmed.is_empty() {
+        return Some(trimmed.to_string());
+    }
+    const CANDIDATES: &[&str] = &[
+        "/var/jb/usr/bin/bash",
+        "/var/jb/bin/bash",
+        "/var/jb/bin/sh",
+        "/var/jb/usr/bin/zsh",
+        "/bin/bash",
+        "/bin/sh",
+    ];
+    for c in CANDIDATES {
+        if Path::new(c).exists() {
+            return Some((*c).to_string());
+        }
+    }
+    None
 }
 
 /// Resolves and ensures the user-visible Workspace directory.
@@ -90,8 +145,16 @@ impl MiniShellSession {
         self.env.insert("WORKSPACE".into(), "/workspace".into());
         self.env.insert("PWD".into(), "/workspace".into());
         self.env.insert("SHELL".into(), "rustudio-sh".into());
+        let mode_line = if self.use_host_shell {
+            match detect_host_shell(&self.host_shell_path) {
+                Some(bin) => format!("Mode: native host shell ({bin}) with built-in fallback"),
+                None => "Mode: host shell requested (no shell binary found; using built-in ARM64 mini-shell)".into(),
+            }
+        } else {
+            "Mode: built-in ARM64 Rust mini-shell".into()
+        };
         format!(
-            "Mini-shell started.\nHost path: {}\nVirtual cwd: /workspace\nDrop files in the iOS Files app under: On My iPhone -> Rustudio -> Workspace",
+            "Mini-shell started.\n{mode_line}\nHost path: {}\nVirtual cwd: /workspace\nDrop files in the iOS Files app under: On My iPhone -> Rustudio -> Workspace",
             self.root.display()
         )
     }
@@ -106,9 +169,19 @@ impl MiniShellSession {
     }
 
     pub fn status(&self) -> J {
+        let host_bin = detect_host_shell(&self.host_shell_path);
+        let active_mode = if self.use_host_shell && host_bin.is_some() {
+            "host_shell"
+        } else {
+            "builtin"
+        };
         json!({
             "running": self.running,
+            "mode": active_mode,
+            "use_host_shell": self.use_host_shell,
+            "host_shell_bin": host_bin,
             "virtual_cwd": self.virtual_path(&self.cwd),
+            "host_cwd": self.cwd.display().to_string(),
             "host_workspace": self.root.display().to_string(),
             "ios_files_path": "On My iPhone -> Rustudio -> Workspace",
             "commands_executed": self.command_count,
@@ -190,11 +263,201 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// Returns `(output_text, is_error)`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn exec_command_line(session: &mut MiniShellSession, command_line: &str) -> (String, bool) {
+    exec_command_line_with_mode(session, command_line, None)
+}
+
+/// Executes a command line using either `"host"` (native jailbreak/POSIX shell),
+/// `"builtin"` (built-in ARM64 Rust mini-shell), or `None`/`"auto"` (respects `session.use_host_shell`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn exec_command_line_with_mode(
+    session: &mut MiniShellSession,
+    command_line: &str,
+    mode: Option<&str>,
+) -> (String, bool) {
     if !session.running {
         let _ = session.start();
     }
-    session.command_count += 1;
 
+    let want_host = match mode.map(|m| m.trim().to_ascii_lowercase()).as_deref() {
+        Some("host") | Some("jb") | Some("jailbreak") | Some("native") => true,
+        Some("builtin") | Some("mini") => false,
+        _ => session.use_host_shell,
+    };
+
+    if want_host {
+        session.command_count += 1;
+        match exec_host_shell_command(session, command_line) {
+            Ok(res) => return res,
+            Err(err) => {
+                // Fall back cleanly to built-in mini-shell (e.g. non-jailbroken iOS / EPERM).
+                let (out, is_err) = exec_builtin_command_line(session, command_line);
+                let prefix = format!(
+                    "[host-shell unavailable ({err}); fell back to built-in ARM64 mini-shell]\n"
+                );
+                return (format!("{prefix}{out}"), is_err);
+            }
+        }
+    }
+
+    session.command_count += 1;
+    exec_builtin_command_line(session, command_line)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn exec_host_shell_command(
+    session: &mut MiniShellSession,
+    command_line: &str,
+) -> Result<(String, bool), String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let shell_bin = detect_host_shell(&session.host_shell_path)
+        .ok_or_else(|| "no host shell binary found (/var/jb/bin/sh or /bin/sh)".to_string())?;
+
+    const PWD_MARKER: &str = "__RUSTUDIO_HOST_PWD_9f3a__=";
+    // Preserve exit code while reporting the post-command working directory.
+    let wrapped = format!(
+        "{command_line}\n__rs_rc=$?\nprintf '\\n{PWD_MARKER}%s\\n' \"$PWD\"\nexit $__rs_rc"
+    );
+
+    let default_path = "/var/jb/usr/local/bin:/var/jb/usr/bin:/var/jb/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    let merged_path = match std::env::var("PATH") {
+        Ok(existing) if !existing.is_empty() => format!("{default_path}:{existing}"),
+        _ => default_path.to_string(),
+    };
+
+    let mut cmd = Command::new(&shell_bin);
+    cmd.arg("-c")
+        .arg(&wrapped)
+        .current_dir(&session.cwd)
+        .env("HOME", session.root.as_os_str())
+        .env("WORKSPACE", session.root.as_os_str())
+        .env("DOCUMENTS", sandbox_root_dir(&session.root).as_os_str())
+        .env("PATH", &merged_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    for (k, v) in &session.env {
+        if !matches!(k.as_str(), "HOME" | "PWD" | "SHELL" | "WORKSPACE" | "PATH") {
+            cmd.env(k, v);
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn {shell_bin}: {e}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = s.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < 256 * 1024 {
+                    let take = (256 * 1024 - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = s.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < 128 * 1024 {
+                    let take = (128 * 1024 - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+
+    let mut stdout_str = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr_str = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+    // Extract updated working directory from the trailing marker.
+    if let Some(pos) = stdout_str.rfind(PWD_MARKER) {
+        let after = &stdout_str[pos + PWD_MARKER.len()..];
+        let new_pwd = after.lines().next().unwrap_or("").trim();
+        if !new_pwd.is_empty() {
+            let p = PathBuf::from(new_pwd);
+            if p.is_dir() {
+                session.cwd = p;
+                session
+                    .env
+                    .insert("PWD".into(), session.cwd.display().to_string());
+            }
+        }
+        let cut = stdout_str[..pos].trim_end_matches('\n').len();
+        stdout_str.truncate(cut);
+    }
+
+    let mut combined = String::new();
+    if !stdout_str.is_empty() {
+        combined.push_str(&stdout_str);
+    }
+    if !stderr_str.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str("[stderr]\n");
+        combined.push_str(&stderr_str);
+    }
+    if timed_out {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str("[host-shell command timed out after 45s]");
+        return Ok((truncate_chars(&combined, MAX_OUTPUT_CHARS), true));
+    }
+
+    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+    let is_err = code != 0;
+    if is_err {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&format!("[exit code {code}]"));
+    }
+    Ok((truncate_chars(&combined, MAX_OUTPUT_CHARS), is_err))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn exec_builtin_command_line(session: &mut MiniShellSession, command_line: &str) -> (String, bool) {
     let segments = split_control_operators(command_line);
     if segments.is_empty() {
         return (String::new(), false);

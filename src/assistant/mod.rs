@@ -6,6 +6,7 @@
 //! session, and executes tool calls against Rustudio's live editor & Luau VM.
 
 pub mod byok;
+pub mod ext_mcp;
 pub mod gen_tools;
 pub mod shell;
 pub mod skills;
@@ -742,6 +743,8 @@ pub struct Assistant {
     last_antigravity_quota_fetch: Option<Instant>,
     antigravity_quota_rx: Option<Receiver<Result<byok::AntigravityQuotaSummary, String>>>,
     pub mini_shell: Arc<std::sync::Mutex<shell::MiniShellSession>>,
+    pub ext_mcp: Arc<std::sync::Mutex<ext_mcp::ExternalMcpRegistry>>,
+    pub ext_mcp_refreshing: Arc<AtomicBool>,
 }
 
 impl Default for Assistant {
@@ -808,6 +811,8 @@ impl Default for Assistant {
             last_antigravity_quota_fetch: None,
             antigravity_quota_rx: None,
             mini_shell: Arc::new(std::sync::Mutex::new(shell::MiniShellSession::default())),
+            ext_mcp: Arc::new(std::sync::Mutex::new(ext_mcp::ExternalMcpRegistry::default())),
+            ext_mcp_refreshing: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -817,6 +822,52 @@ impl Assistant {
     pub fn refresh_skills_cache(&mut self) {
         self.skills_cache = skills::list();
         self.skills_disabled_cache = skills::disabled();
+    }
+
+    /// Connects to all enabled external HTTP/SSE MCP servers on a background thread
+    /// and updates `self.ext_mcp` with their live tool lists.
+    pub fn refresh_external_mcp_servers(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.ext_mcp_refreshing.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let servers = self.byok.external_mcp_servers.clone();
+            let reg_arc = Arc::clone(&self.ext_mcp);
+            let busy_flag = Arc::clone(&self.ext_mcp_refreshing);
+            let egui_ctx = self.egui_ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("assistant-ext-mcp-refresh".into())
+                .stack_size(ASSISTANT_WORKER_STACK_BYTES)
+                .spawn(move || {
+                    let mut new_states = HashMap::new();
+                    for srv in servers {
+                        if !srv.enabled {
+                            new_states.insert(
+                                srv.id.clone(),
+                                ext_mcp::ExternalMcpServerState {
+                                    server: srv,
+                                    session_id: None,
+                                    tools: Vec::new(),
+                                    status: "Disabled".into(),
+                                    connected: false,
+                                },
+                            );
+                            continue;
+                        }
+                        let st = ext_mcp::connect_and_list_tools(&srv);
+                        new_states.insert(srv.id.clone(), st);
+                    }
+                    if let Ok(mut reg) = reg_arc.lock() {
+                        reg.servers = new_states;
+                        reg.rebuild_tool_map();
+                    }
+                    busy_flag.store(false, Ordering::SeqCst);
+                    if let Some(c) = egui_ctx {
+                        c.request_repaint();
+                    }
+                });
+        }
     }
 }
 
@@ -1248,6 +1299,9 @@ impl Assistant {
         }
         self.loaded = true;
         self.byok = ByokConfig::load();
+        if self.byok.external_mcp_servers.iter().any(|s| s.enabled && !s.url.trim().is_empty()) {
+            self.refresh_external_mcp_servers();
+        }
         let store_opt: Option<SavedStore> = {
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -2092,8 +2146,17 @@ impl Editor {
                 return;
             }
             let cfg = self.assistant.byok.clone();
-            let tool_defs =
-                tools::byok_tool_definitions(mode == AssistantMode::Plan, has_roblox_session);
+            let ext_mcp_tools = self
+                .assistant
+                .ext_mcp
+                .lock()
+                .map(|r| r.tool_definitions())
+                .unwrap_or_default();
+            let tool_defs = tools::byok_tool_definitions(
+                mode == AssistantMode::Plan,
+                has_roblox_session,
+                &ext_mcp_tools,
+            );
             let system = byok::build_byok_system_prompt(mode == AssistantMode::Plan);
 
             let Some(thread) = self.assistant.active_thread_mut() else {
@@ -3526,44 +3589,58 @@ impl Editor {
                     );
                 }
             }
-            tools::ToolExec::BgShell { action, command } => {
+            tools::ToolExec::BgShell {
+                action,
+                command,
+                mode,
+            } => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let (tx, rx) = mpsc::channel();
                     let shell_arc = Arc::clone(&self.assistant.mini_shell);
+                    let use_host = self.assistant.byok.shell_use_host_shell;
+                    let host_path = self.assistant.byok.shell_host_path.clone();
                     let egui_ctx = self.assistant.egui_ctx.clone();
                     let _ = std::thread::Builder::new()
                         .name("assistant-mini-shell".into())
                         .stack_size(ASSISTANT_WORKER_STACK_BYTES)
                         .spawn(move || {
                             let res = match shell_arc.lock() {
-                                Ok(mut sess) => match action.as_str() {
-                                    "start" => (
-                                        vec![json!({ "type": "text", "text": sess.start() })],
-                                        false,
-                                    ),
-                                    "stop" => (
-                                        vec![json!({ "type": "text", "text": sess.stop() })],
-                                        false,
-                                    ),
-                                    "status" => (
-                                        vec![json!({
-                                            "type": "text",
-                                            "text": serde_json::to_string_pretty(&sess.status()).unwrap_or_default()
-                                        })],
-                                        false,
-                                    ),
-                                    _ => {
-                                        let cmd = command.as_deref().unwrap_or("");
-                                        let (out, is_err) = shell::exec_command_line(&mut sess, cmd);
-                                        let text = if out.is_empty() {
-                                            "(no output)".to_string()
-                                        } else {
-                                            out
-                                        };
-                                        (vec![json!({ "type": "text", "text": text })], is_err)
+                                Ok(mut sess) => {
+                                    sess.use_host_shell = use_host;
+                                    sess.host_shell_path = host_path;
+                                    match action.as_str() {
+                                        "start" => (
+                                            vec![json!({ "type": "text", "text": sess.start() })],
+                                            false,
+                                        ),
+                                        "stop" => (
+                                            vec![json!({ "type": "text", "text": sess.stop() })],
+                                            false,
+                                        ),
+                                        "status" => (
+                                            vec![json!({
+                                                "type": "text",
+                                                "text": serde_json::to_string_pretty(&sess.status()).unwrap_or_default()
+                                            })],
+                                            false,
+                                        ),
+                                        _ => {
+                                            let cmd = command.as_deref().unwrap_or("");
+                                            let (out, is_err) = shell::exec_command_line_with_mode(
+                                                &mut sess,
+                                                cmd,
+                                                mode.as_deref(),
+                                            );
+                                            let text = if out.is_empty() {
+                                                "(no output)".to_string()
+                                            } else {
+                                                out
+                                            };
+                                            (vec![json!({ "type": "text", "text": text })], is_err)
+                                        }
                                     }
-                                },
+                                }
                                 Err(_) => (
                                     vec![json!({ "type": "text", "text": "Mini-shell lock poisoned." })],
                                     true,
@@ -3581,18 +3658,80 @@ impl Editor {
                         tool_call_id: tool_call_id.to_string(),
                         kind: ActiveToolKind::AsyncResult {
                             rx,
-                            deadline: Instant::now() + Duration::from_secs(45),
+                            deadline: Instant::now() + Duration::from_secs(50),
                         },
                     });
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let _ = (action, command);
+                    let _ = (action, command, mode);
                     self.assistant_complete_tool(
                         thread_id,
                         msg_index,
                         tool_index,
                         vec![json!({ "type": "text", "text": "Mini-shell is not supported in wasm32 builds." })],
+                        true,
+                    );
+                }
+            }
+            tools::ToolExec::BgExternalMcp { exposed_name, args } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let (tx, rx) = mpsc::channel();
+                    let reg_arc = Arc::clone(&self.assistant.ext_mcp);
+                    let egui_ctx = self.assistant.egui_ctx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("assistant-ext-mcp-call".into())
+                        .stack_size(ASSISTANT_WORKER_STACK_BYTES)
+                        .spawn(move || {
+                            let lookup = reg_arc.lock().ok().and_then(|r| r.lookup(&exposed_name));
+                            let res = match lookup {
+                                Some((server, sid, raw_name)) => {
+                                    let (blocks, is_err, new_sid) = ext_mcp::call_tool(
+                                        &server,
+                                        sid.as_deref(),
+                                        &raw_name,
+                                        &args,
+                                    );
+                                    if new_sid != sid {
+                                        if let Ok(mut reg) = reg_arc.lock() {
+                                            reg.update_session_id(&server.id, new_sid);
+                                        }
+                                    }
+                                    (blocks, is_err)
+                                }
+                                None => (
+                                    vec![json!({
+                                        "type": "text",
+                                        "text": format!("External MCP tool '{exposed_name}' is no longer connected.")
+                                    })],
+                                    true,
+                                ),
+                            };
+                            let _ = tx.send(res);
+                            if let Some(c) = egui_ctx {
+                                c.request_repaint();
+                            }
+                        });
+                    self.assistant.active_tool = Some(ActiveToolOp {
+                        thread_id: thread_id.to_string(),
+                        msg_index,
+                        tool_index,
+                        tool_call_id: tool_call_id.to_string(),
+                        kind: ActiveToolKind::AsyncResult {
+                            rx,
+                            deadline: Instant::now() + Duration::from_secs(65),
+                        },
+                    });
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (exposed_name, args);
+                    self.assistant_complete_tool(
+                        thread_id,
+                        msg_index,
+                        tool_index,
+                        vec![json!({ "type": "text", "text": "External MCP calls are not supported in wasm32 builds." })],
                         true,
                     );
                 }

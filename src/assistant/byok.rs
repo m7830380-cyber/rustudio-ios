@@ -395,6 +395,16 @@ pub struct ByokConfig {
     pub active_custom_provider_id: String,
     pub custom_providers: Vec<CustomOpenAiProvider>,
     pub reasoning_effort: ReasoningEffort,
+    /// When true, the `shell` tool uses the native jailbreak/host POSIX shell
+    /// (`/var/jb/bin/sh` or `/bin/sh`) with automatic fallback to the built-in ARM64 mini-shell.
+    #[serde(default)]
+    pub shell_use_host_shell: bool,
+    /// Optional explicit host shell binary path (empty = auto-detect `/var/jb/usr/bin/bash`, `/var/jb/bin/sh`, `/bin/sh`).
+    #[serde(default)]
+    pub shell_host_path: String,
+    /// User-configured external HTTP/SSE MCP servers (e.g. local Procursus/iSH or remote REA server).
+    #[serde(default)]
+    pub external_mcp_servers: Vec<super::ext_mcp::ExternalMcpServer>,
 }
 
 impl Default for ByokConfig {
@@ -423,6 +433,9 @@ impl Default for ByokConfig {
             active_custom_provider_id: String::new(),
             custom_providers: Vec::new(),
             reasoning_effort: ReasoningEffort::Auto,
+            shell_use_host_shell: false,
+            shell_host_path: String::new(),
+            external_mcp_servers: Vec::new(),
         }
     }
 }
@@ -895,23 +908,37 @@ fn config_path() -> Option<std::path::PathBuf> {
     dirs::config_dir().map(|d| d.join("rustudio").join("assistant_byok.json"))
 }
 
-/// Builds a concise, high-signal system prompt for BYOK models with full Rustudio MCP access.
+/// Builds a concise, high-signal system prompt for BYOK models with full Rustudio MCP access,
+/// plus live-loaded `GEMINI.md` user instructions.
 pub fn build_byok_system_prompt(plan_mode: bool) -> String {
     let mode_guidance = if plan_mode {
         "You are currently in PLAN mode (read-only). Inspect the place thoroughly using read tools, ask clarifying questions with `ask_questions` if needed, and present a clear implementation plan using `finalize_plan` (and `update_plan`). Do not attempt mutating actions."
     } else {
-        "You are in AGENT mode with FULL, UNRESTRICTED Rustudio MCP server access (all tool calls execute immediately without permission prompts). You can inspect the DataModel, read/grep/edit scripts (`multi_edit` or `set_source`), create/modify/clone/move/delete instances (`create_instance`, `set_properties`, `clone_instance`, `move_instance`, `delete_instances`), run Luau in Edit/Server/Client (`run_luau`), start/stop Play & Run sessions (`play`, `stop`), move the camera (`set_camera`), capture viewport screenshots (`screenshot`), record animated views (`record_view`), read Output logs (`read_output`), run live MicroProfiler captures (`capture_profile`), animate rigs (`bee_*`), save/manage the place, search the live web (`search_web`), make curl-like HTTP requests (`http_request`), operate the built-in native ARM64 Workspace mini-shell (`shell`, mapped to `/workspace` -> iOS Files `On My iPhone -> Rustudio -> Workspace` with `ls`, `cat`, `grep`, `find`, `file`, `peinfo` for Windows `.exe`/`.dll` headers/sections/imports/exports, `strings`, `xxd`, `entropy`, `sha256sum`, `curl`, pipes & redirects), and (when signed in to Roblox) search/insert Creator Store assets (`search_asset`, `insert_asset`) as well as generate 3D assets (`generate_procedural_model`, `generate_mesh`, `generate_material`, `generate_texture`). Act directly and autonomously—do not ask the user for permission before calling tools."
+        "You are in AGENT mode with FULL, UNRESTRICTED Rustudio MCP server access (all tool calls execute immediately without permission prompts). You can inspect the DataModel, read/grep/edit scripts (`multi_edit` or `set_source`), create/modify/clone/move/delete instances (`create_instance`, `set_properties`, `clone_instance`, `move_instance`, `delete_instances`), run Luau in Edit/Server/Client (`run_luau`), start/stop Play & Run sessions (`play`, `stop`), move the camera (`set_camera`), capture viewport screenshots (`screenshot`), record animated views (`record_view`), read Output logs (`read_output`), run live MicroProfiler captures (`capture_profile`), animate rigs (`bee_*`), save/manage the place, search the live web (`search_web`), make curl-like HTTP requests (`http_request`), operate the Workspace shell (`shell`, mapped to `/workspace` -> iOS Files `On My iPhone -> Rustudio -> Workspace`, supporting both the built-in ARM64 Rust mini-shell with `ls`, `cat`, `grep`, `find`, `file`, `peinfo`, `strings`, `xxd`, `entropy`, `sha256sum`, `curl`, and optional native jailbreak/host shell mode when enabled), load user skills via `load_skill` (from `On My iPhone -> Rustudio -> Skills`), call any connected external HTTP/SSE MCP server tools (`ext_<server>__*`), and (when signed in to Roblox) search/insert Creator Store assets (`search_asset`, `insert_asset`) as well as generate 3D assets (`generate_procedural_model`, `generate_mesh`, `generate_material`, `generate_texture`). Act directly and autonomously—do not ask the user for permission before calling tools."
     };
-    format!(
-        "You are an expert Roblox game development AI assistant embedded inside Rustudio (a native Roblox Studio editor).\n\
+    let mut prompt = format!(
+        "You are an expert Roblox game development & reverse-engineering AI assistant embedded inside Rustudio (a native Roblox Studio editor).\n\
          {mode_guidance}\n\n\
          Guidelines:\n\
          - Always inspect the place before making assumptions about existing instances or scripts.\n\
          - Prefer `multi_edit` for surgical edits to existing scripts, and `set_properties` / `create_instance` / `run_luau` for 3D scene edits.\n\
          - Use Luau best practices (strict types where helpful, `task.wait`/`task.spawn`, proper client/server separation, `ReplicatedStorage` RemoteEvents/RemoteFunctions).\n\
          - After making visual or gameplay changes, you can verify with `screenshot`, `play`, and `read_output`.\n\
+         - If a user skill in `load_skill` applies to the request, call `load_skill` before proceeding.\n\
          - Keep responses clear, concise, and grounded in what you actually observed from tool outputs."
-    )
+    );
+
+    let gemini_files = super::skills::load_gemini_md_files();
+    if !gemini_files.is_empty() {
+        prompt.push_str("\n\nThe following user instructions were loaded from GEMINI.md. Follow them closely:\n");
+        for (source, content) in gemini_files {
+            prompt.push_str(&format!(
+                "\n<gemini_md source=\"{source}\">\n{content}\n</gemini_md>\n"
+            ));
+        }
+    }
+
+    prompt
 }
 
 // ---------------------------------------------------------------------------
@@ -4777,11 +4804,11 @@ mod tests {
         let mut all_tool_sets: Vec<(&str, Vec<ToolDefinition>)> = vec![
             (
                 "byok_agent",
-                super::super::tools::byok_tool_definitions(false, true),
+                super::super::tools::byok_tool_definitions(false, true, &[]),
             ),
             (
                 "byok_plan",
-                super::super::tools::byok_tool_definitions(true, true),
+                super::super::tools::byok_tool_definitions(true, true, &[]),
             ),
             (
                 "assistant_agent",
