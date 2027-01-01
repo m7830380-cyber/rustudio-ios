@@ -1923,7 +1923,24 @@ impl Editor {
                     .flatten()
                     .collect();
 
-                    let total_w = (ui.available_width() - 24.0).max(120.0);
+                    let group_tag = {
+                        let n = group.display_name.to_ascii_lowercase();
+                        if n.contains("gemini") {
+                            "Gemini"
+                        } else if n.contains("claude") || n.contains("gpt") || n.contains("3p") {
+                            "Claude/GPT"
+                        } else {
+                            group.display_name.as_str()
+                        }
+                    };
+                    ui.label(
+                        RichText::new(group_tag)
+                            .size(10.0)
+                            .strong()
+                            .color(text_faint()),
+                    );
+
+                    let total_w = (ui.available_width() - 24.0).max(110.0);
                     let slot_w = (total_w / items.len().max(1) as f32) - 8.0;
 
                     for (short_lbl, b) in items {
