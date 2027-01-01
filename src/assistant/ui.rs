@@ -5040,13 +5040,14 @@ fn render_tool_row(
 
 fn tool_icon(name: &str) -> &'static str {
     match name {
-        "execute_luau" | "run_luau" | "read_output" | "get_console_output" => "terminal",
+        "execute_luau" | "run_luau" | "read_output" | "get_console_output" | "shell" | "http_request" => "terminal",
         "multi_edit" | "script_read" | "get_source" | "set_source" => "code",
         "search_game_tree"
         | "inspect_instance"
         | "script_search"
         | "script_grep"
         | "search_asset"
+        | "search_web"
         | "get_tree"
         | "get_properties"
         | "grep_scripts"
@@ -5074,6 +5075,8 @@ fn tool_human_title(tc: &ToolCallRecord) -> String {
         .or_else(|| tc.input.get("parent"))
         .or_else(|| tc.input.get("pattern"))
         .or_else(|| tc.input.get("query"))
+        .or_else(|| tc.input.get("url"))
+        .or_else(|| tc.input.get("command"))
         .or_else(|| tc.input.get("keywords"))
         .or_else(|| tc.input.get("assetName"))
         .or_else(|| tc.input.get("name"))
@@ -5138,6 +5141,40 @@ fn tool_human_title(tc: &ToolCallRecord) -> String {
             Some(q) => format!("Searched Creator Store for \"{q}\""),
             None => "Searched Creator Store".into(),
         },
+        "search_web" => match target {
+            Some(q) => format!("{} web for \"{q}\"", if running { "Searching" } else { "Searched" }),
+            None => if running { "Searching web…" } else { "Searched web" }.into(),
+        },
+        "http_request" => {
+            let method = tc
+                .input
+                .get("method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("GET");
+            match target {
+                Some(u) => format!("{} {method} {u}", if running { "Fetching" } else { "Fetched" }),
+                None => if running { "Running HTTP request…" } else { "HTTP request" }.into(),
+            }
+        }
+        "shell" => {
+            let action = tc
+                .input
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("exec");
+            match action {
+                "start" => "Started mini-shell".into(),
+                "stop" => "Stopped mini-shell".into(),
+                "status" => "Checked mini-shell status".into(),
+                _ => match target {
+                    Some(cmd) => {
+                        let short: String = cmd.chars().take(48).collect();
+                        format!("{} `{short}`", if running { "Running" } else { "Ran" })
+                    }
+                    None => if running { "Running shell…" } else { "Ran shell" }.into(),
+                },
+            }
+        }
         "insert_asset" => {
             let id = tc.input.get("assetId").and_then(|v| v.as_u64()).unwrap_or(0);
             match target {

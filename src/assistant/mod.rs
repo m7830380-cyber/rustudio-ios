@@ -7,6 +7,7 @@
 
 pub mod byok;
 pub mod gen_tools;
+pub mod shell;
 pub mod skills;
 pub mod tools;
 pub mod ui;
@@ -667,6 +668,10 @@ enum ActiveToolKind {
     BgWait {
         deadline: Instant,
     },
+    AsyncResult {
+        rx: Receiver<(Vec<J>, bool)>,
+        deadline: Instant,
+    },
     Questions {
         questions: Vec<AskQuestion>,
     },
@@ -736,6 +741,7 @@ pub struct Assistant {
     pub antigravity_quota_loading: bool,
     last_antigravity_quota_fetch: Option<Instant>,
     antigravity_quota_rx: Option<Receiver<Result<byok::AntigravityQuotaSummary, String>>>,
+    pub mini_shell: Arc<std::sync::Mutex<shell::MiniShellSession>>,
 }
 
 impl Default for Assistant {
@@ -801,6 +807,7 @@ impl Default for Assistant {
             antigravity_quota_loading: false,
             last_antigravity_quota_fetch: None,
             antigravity_quota_rx: None,
+            mini_shell: Arc::new(std::sync::Mutex::new(shell::MiniShellSession::default())),
         }
     }
 }
@@ -3100,6 +3107,40 @@ impl Editor {
                     self.assistant.active_tool = Some(active);
                 }
             }
+            ActiveToolKind::AsyncResult { rx, deadline } => match rx.try_recv() {
+                Ok((content, is_error)) => {
+                    self.assistant_complete_tool(
+                        &active.thread_id,
+                        active.msg_index,
+                        active.tool_index,
+                        content,
+                        is_error,
+                    );
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.assistant_complete_tool(
+                        &active.thread_id,
+                        active.msg_index,
+                        active.tool_index,
+                        vec![json!({ "type": "text", "text": "Background tool worker terminated unexpectedly." })],
+                        true,
+                    );
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if Instant::now() > *deadline {
+                        self.assistant_complete_tool(
+                            &active.thread_id,
+                            active.msg_index,
+                            active.tool_index,
+                            vec![json!({ "type": "text", "text": "Timed out waiting for web/shell tool." })],
+                            true,
+                        );
+                    } else {
+                        ctx.request_repaint_after(Duration::from_millis(50));
+                        self.assistant.active_tool = Some(active);
+                    }
+                }
+            },
             ActiveToolKind::Questions { .. } => {
                 // Handled interactively by the UI (`assistant_submit_questions`).
                 self.assistant.active_tool = Some(active);
@@ -3391,6 +3432,167 @@ impl Editor {
                         msg_index,
                         tool_index,
                         vec![json!({ "type": "text", "text": "Sign in to your Roblox account to use Texture generation." })],
+                        true,
+                    );
+                }
+            }
+            tools::ToolExec::BgWebSearch { query, max_results } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let (tx, rx) = mpsc::channel();
+                    let egui_ctx = self.assistant.egui_ctx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("assistant-web-search".into())
+                        .stack_size(ASSISTANT_WORKER_STACK_BYTES)
+                        .spawn(move || {
+                            let res = tools::run_web_search(&query, max_results);
+                            let _ = tx.send(res);
+                            if let Some(c) = egui_ctx {
+                                c.request_repaint();
+                            }
+                        });
+                    self.assistant.active_tool = Some(ActiveToolOp {
+                        thread_id: thread_id.to_string(),
+                        msg_index,
+                        tool_index,
+                        tool_call_id: tool_call_id.to_string(),
+                        kind: ActiveToolKind::AsyncResult {
+                            rx,
+                            deadline: Instant::now() + Duration::from_secs(30),
+                        },
+                    });
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (query, max_results);
+                    self.assistant_complete_tool(
+                        thread_id,
+                        msg_index,
+                        tool_index,
+                        vec![json!({ "type": "text", "text": "Web search is not supported in wasm32 builds." })],
+                        true,
+                    );
+                }
+            }
+            tools::ToolExec::BgHttpRequest {
+                url,
+                method,
+                headers,
+                body,
+                strip_html,
+                max_chars,
+            } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let (tx, rx) = mpsc::channel();
+                    let egui_ctx = self.assistant.egui_ctx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("assistant-http-req".into())
+                        .stack_size(ASSISTANT_WORKER_STACK_BYTES)
+                        .spawn(move || {
+                            let res = tools::run_http_request(
+                                &url,
+                                &method,
+                                &headers,
+                                body.as_deref(),
+                                strip_html,
+                                max_chars,
+                            );
+                            let _ = tx.send(res);
+                            if let Some(c) = egui_ctx {
+                                c.request_repaint();
+                            }
+                        });
+                    self.assistant.active_tool = Some(ActiveToolOp {
+                        thread_id: thread_id.to_string(),
+                        msg_index,
+                        tool_index,
+                        tool_call_id: tool_call_id.to_string(),
+                        kind: ActiveToolKind::AsyncResult {
+                            rx,
+                            deadline: Instant::now() + Duration::from_secs(35),
+                        },
+                    });
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (url, method, headers, body, strip_html, max_chars);
+                    self.assistant_complete_tool(
+                        thread_id,
+                        msg_index,
+                        tool_index,
+                        vec![json!({ "type": "text", "text": "HTTP requests are not supported in wasm32 builds." })],
+                        true,
+                    );
+                }
+            }
+            tools::ToolExec::BgShell { action, command } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let (tx, rx) = mpsc::channel();
+                    let shell_arc = Arc::clone(&self.assistant.mini_shell);
+                    let egui_ctx = self.assistant.egui_ctx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("assistant-mini-shell".into())
+                        .stack_size(ASSISTANT_WORKER_STACK_BYTES)
+                        .spawn(move || {
+                            let res = match shell_arc.lock() {
+                                Ok(mut sess) => match action.as_str() {
+                                    "start" => (
+                                        vec![json!({ "type": "text", "text": sess.start() })],
+                                        false,
+                                    ),
+                                    "stop" => (
+                                        vec![json!({ "type": "text", "text": sess.stop() })],
+                                        false,
+                                    ),
+                                    "status" => (
+                                        vec![json!({
+                                            "type": "text",
+                                            "text": serde_json::to_string_pretty(&sess.status()).unwrap_or_default()
+                                        })],
+                                        false,
+                                    ),
+                                    _ => {
+                                        let cmd = command.as_deref().unwrap_or("");
+                                        let (out, is_err) = shell::exec_command_line(&mut sess, cmd);
+                                        let text = if out.is_empty() {
+                                            "(no output)".to_string()
+                                        } else {
+                                            out
+                                        };
+                                        (vec![json!({ "type": "text", "text": text })], is_err)
+                                    }
+                                },
+                                Err(_) => (
+                                    vec![json!({ "type": "text", "text": "Mini-shell lock poisoned." })],
+                                    true,
+                                ),
+                            };
+                            let _ = tx.send(res);
+                            if let Some(c) = egui_ctx {
+                                c.request_repaint();
+                            }
+                        });
+                    self.assistant.active_tool = Some(ActiveToolOp {
+                        thread_id: thread_id.to_string(),
+                        msg_index,
+                        tool_index,
+                        tool_call_id: tool_call_id.to_string(),
+                        kind: ActiveToolKind::AsyncResult {
+                            rx,
+                            deadline: Instant::now() + Duration::from_secs(45),
+                        },
+                    });
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (action, command);
+                    self.assistant_complete_tool(
+                        thread_id,
+                        msg_index,
+                        tool_index,
+                        vec![json!({ "type": "text", "text": "Mini-shell is not supported in wasm32 builds." })],
                         true,
                     );
                 }

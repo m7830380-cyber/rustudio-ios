@@ -57,6 +57,22 @@ pub(crate) enum ToolExec {
         request: rustudio_account::generation::TextureGenRequest,
         target_ref: Ref,
     },
+    /// Runs a live web search on a background thread (works without Roblox login).
+    BgWebSearch { query: String, max_results: usize },
+    /// Runs an arbitrary curl-like HTTP request on a background thread.
+    BgHttpRequest {
+        url: String,
+        method: String,
+        headers: Vec<(String, String)>,
+        body: Option<String>,
+        strip_html: Option<bool>,
+        max_chars: usize,
+    },
+    /// Runs a command or lifecycle action (`start`/`exec`/`stop`/`status`) in the native Workspace mini-shell.
+    BgShell {
+        action: String,
+        command: Option<String>,
+    },
     /// Pauses for the user to answer interactive questions in the chat panel.
     AwaitUserQuestions { questions: Vec<AskQuestion> },
 }
@@ -149,7 +165,67 @@ pub fn byok_tool_definitions(plan_mode: bool, has_roblox_session: bool) -> Vec<T
         }
     }
 
+    // Add native web search, curl-like HTTP, and iOS Workspace mini-shell tools for BYOK/Antigravity.
+    for extra in extra_agent_tool_definitions() {
+        if seen.insert(extra.name.clone()) {
+            tools.push(extra);
+        }
+    }
+
     tools
+}
+
+/// Native web search, curl-like HTTP, and Workspace mini-shell tools exposed to BYOK / Antigravity.
+fn extra_agent_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "search_web".into(),
+            description: "Search the live web for documentation, APIs, error messages, Luau/Roblox references, or general information. Returns titles, URLs, and snippets.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query." },
+                    "max_results": { "type": "integer", "description": "Maximum results to return (default 8, max 20)." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolDefinition {
+            name: "http_request".into(),
+            description: "Make a live HTTP/HTTPS request (like curl): GET, POST, PUT, PATCH, DELETE, or HEAD with optional headers and request body. Returns HTTP status, response headers, and body (with optional HTML-to-text stripping for web pages).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Full http:// or https:// URL." },
+                    "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"], "description": "HTTP method (default GET)." },
+                    "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional HTTP request headers." },
+                    "body": { "type": "string", "description": "Optional request body string." },
+                    "strip_html": { "type": "boolean", "description": "When true (default for text/html responses), strips HTML tags/scripts into readable text. Set false for raw HTML." },
+                    "max_chars": { "type": "integer", "description": "Max response body characters to return (default 24000, max 32000)." }
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolDefinition {
+            name: "shell".into(),
+            description: "Operate the built-in native ARM64 mini-shell inside Rustudio's user-visible Workspace folder (iOS Files app: On My iPhone -> Rustudio -> Workspace, mapped to /workspace; sibling Rustudio folders at /documents). You can start/stop the shell on demand, or pass action='exec' (auto-starts if stopped) to run shell commands with pipes (|), redirects (>, >>), and chaining (&&, ||, ;). Supports: ls, cd, pwd, tree, cat, head, tail, wc, mkdir, rm, cp, mv, touch, stat, find, grep, sort, uniq, echo, env, export, base64, sha256sum, blake3sum, file, peinfo (Windows PE/EXE headers, sections, imports, exports), strings (-n, -u UTF-16LE, -t x), xxd/hexdump (-s, -l), entropy, and curl (-X, -H, -d, -i, -I, -o).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["exec", "start", "stop", "status"],
+                        "description": "Shell action: 'exec' runs a command (auto-starts session), 'start' initializes/resets session, 'stop' shuts down session and clears state, 'status' inspects current session and workspace path."
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command line to execute when action is 'exec' (e.g. 'ls -la', 'peinfo sample.exe', 'strings -n 6 sample.exe | grep -i http', 'curl -s https://example.com -o page.html')."
+                    }
+                },
+                "required": ["action"]
+            }),
+        },
+    ]
 }
 
 /// Returns the tool definitions sent to Roblox's `/v1/system-prompt` and `/v1/conversation`.
@@ -510,6 +586,9 @@ pub(crate) fn execute_tool(ed: &mut Editor, ctx: &egui::Context, name: &str, arg
         "screen_capture" => exec_screen_capture(ed, ctx),
         "search_asset" => exec_search_asset(args),
         "insert_asset" => exec_insert_asset(args),
+        "search_web" => exec_search_web(args),
+        "http_request" => exec_http_request(args),
+        "shell" => exec_shell(args),
         "generate_procedural_model" => exec_generate_procedural_model(ed, args),
         "generate_mesh" => exec_generate_mesh(ed, args),
         "generate_material" => exec_generate_material(ed, args),
@@ -1128,6 +1207,74 @@ fn exec_search_asset(args: &J) -> ToolExec {
     }
 }
 
+fn exec_search_web(args: &J) -> ToolExec {
+    let query = str_arg(args, &["query", "q"]).unwrap_or("").trim().to_string();
+    if query.is_empty() {
+        return ToolExec::err("Error: 'query' must be non-empty.");
+    }
+    let max_results = args
+        .get("max_results")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(8)
+        .clamp(1, 20) as usize;
+    ToolExec::BgWebSearch { query, max_results }
+}
+
+fn exec_http_request(args: &J) -> ToolExec {
+    let url = str_arg(args, &["url"]).unwrap_or("").trim().to_string();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return ToolExec::err("Error: 'url' must start with http:// or https://.");
+    }
+    let method = str_arg(args, &["method"])
+        .unwrap_or("GET")
+        .trim()
+        .to_ascii_uppercase();
+    if !matches!(
+        method.as_str(),
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
+    ) {
+        return ToolExec::err(format!("Error: unsupported HTTP method '{method}'."));
+    }
+    let mut headers = Vec::new();
+    if let Some(obj) = args.get("headers").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(vs) = v.as_str() {
+                headers.push((k.clone(), vs.to_string()));
+            }
+        }
+    }
+    let body = args
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let strip_html = args.get("strip_html").and_then(|v| v.as_bool());
+    let max_chars = args
+        .get("max_chars")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(24_000)
+        .clamp(512, 32_000) as usize;
+    ToolExec::BgHttpRequest {
+        url,
+        method,
+        headers,
+        body,
+        strip_html,
+        max_chars,
+    }
+}
+
+fn exec_shell(args: &J) -> ToolExec {
+    let action = str_arg(args, &["action"])
+        .unwrap_or("exec")
+        .trim()
+        .to_ascii_lowercase();
+    let command = str_arg(args, &["command", "cmd"]).map(str::to_string);
+    if action == "exec" && command.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return ToolExec::err("Error: 'command' is required when action is 'exec'.");
+    }
+    ToolExec::BgShell { action, command }
+}
+
 fn exec_insert_asset(args: &J) -> ToolExec {
     let asset_id = args
         .get("assetId")
@@ -1588,4 +1735,436 @@ fn percent_encode(s: &str) -> String {
         }
     }
     out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn strip_html_tags(html: &str) -> String {
+    // Strip <script>, <style>, and <noscript> blocks first.
+    let lower = html.to_ascii_lowercase();
+    let mut cleaned = String::with_capacity(html.len());
+    let mut i = 0usize;
+    while i < html.len() {
+        let rest_lower = &lower[i..];
+        let mut skipped = false;
+        for tag in ["<script", "<style", "<noscript"] {
+            if rest_lower.starts_with(tag) {
+                let end_tag = format!("</{}", &tag[1..]);
+                if let Some(rel_end) = rest_lower.find(&end_tag) {
+                    let after = i + rel_end + end_tag.len();
+                    if let Some(gt) = lower[after..].find('>') {
+                        i = after + gt + 1;
+                        cleaned.push(' ');
+                        skipped = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if skipped {
+            continue;
+        }
+        if html.as_bytes()[i] == b'<' {
+            if let Some(gt) = html[i..].find('>') {
+                let tag_slice = &lower[i..i + gt + 1];
+                if tag_slice.starts_with("<br")
+                    || tag_slice.starts_with("</p")
+                    || tag_slice.starts_with("</div")
+                    || tag_slice.starts_with("</li")
+                    || tag_slice.starts_with("</h")
+                    || tag_slice.starts_with("</tr")
+                {
+                    cleaned.push('\n');
+                } else {
+                    cleaned.push(' ');
+                }
+                i += gt + 1;
+                continue;
+            }
+        }
+        if let Some(ch) = html[i..].chars().next() {
+            cleaned.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let decoded = decode_html_entities(&cleaned);
+    let mut out_lines = Vec::new();
+    for line in decoded.lines() {
+        let collapsed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            out_lines.push(collapsed);
+        }
+    }
+    out_lines.join("\n")
+}
+
+fn unwrap_ddg_url(raw: &str) -> String {
+    let decoded = decode_html_entities(raw);
+    if let Some(pos) = decoded.find("uddg=") {
+        let after = &decoded[pos + 5..];
+        let encoded = after.split('&').next().unwrap_or(after);
+        let url = percent_decode(encoded);
+        if url.starts_with("http://") || url.starts_with("https://") {
+            return url;
+        }
+    }
+    if decoded.starts_with("//") {
+        format!("https:{decoded}")
+    } else {
+        decoded
+    }
+}
+
+fn extract_attr(tag: &str, attr: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let pat = format!("{attr}={quote}");
+        if let Some(pos) = tag.find(&pat) {
+            let rest = &tag[pos + pat.len()..];
+            if let Some(end) = rest.find(quote) {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_ddg_html_results(html: &str, max_results: usize) -> Vec<J> {
+    let mut results = Vec::new();
+    let mut pos = 0usize;
+    while results.len() < max_results {
+        let Some(rel) = html[pos..].find("class=\"result__a\"") else {
+            break;
+        };
+        let marker_idx = pos + rel;
+        let tag_start = html[..marker_idx].rfind('<').unwrap_or(marker_idx);
+        let Some(tag_end_rel) = html[marker_idx..].find('>') else {
+            break;
+        };
+        let tag_end = marker_idx + tag_end_rel;
+        let open_tag = &html[tag_start..=tag_end];
+        let href = extract_attr(open_tag, "href")
+            .map(|h| unwrap_ddg_url(&h))
+            .unwrap_or_default();
+
+        let Some(close_a_rel) = html[tag_end + 1..].find("</a>") else {
+            break;
+        };
+        let title_raw = &html[tag_end + 1..tag_end + 1 + close_a_rel];
+        let title = strip_html_tags(title_raw);
+        let after_a = tag_end + 1 + close_a_rel + 4;
+
+        // Look ahead up to 1500 bytes for a matching `result__snippet`.
+        let lookahead_end = (after_a + 1800).min(html.len());
+        let mut snippet = String::new();
+        if let Some(s_rel) = html[after_a..lookahead_end].find("result__snippet") {
+            let s_idx = after_a + s_rel;
+            if let Some(s_gt) = html[s_idx..].find('>') {
+                let s_body_start = s_idx + s_gt + 1;
+                if let Some(s_close) = html[s_body_start..].find("</a>").or_else(|| html[s_body_start..].find("</td>")) {
+                    snippet = strip_html_tags(&html[s_body_start..s_body_start + s_close]);
+                }
+            }
+        }
+
+        if !title.is_empty() && !href.is_empty() {
+            results.push(json!({
+                "title": title,
+                "url": href,
+                "snippet": snippet,
+            }));
+        }
+        pos = after_a;
+    }
+    results
+}
+
+fn parse_ddg_lite_results(html: &str, max_results: usize) -> Vec<J> {
+    let mut results = Vec::new();
+    let mut pos = 0usize;
+    while results.len() < max_results {
+        let Some(rel) = html[pos..].find("class='result-link'").or_else(|| html[pos..].find("class=\"result-link\"")) else {
+            break;
+        };
+        let marker_idx = pos + rel;
+        let tag_start = html[..marker_idx].rfind('<').unwrap_or(marker_idx);
+        let Some(tag_end_rel) = html[marker_idx..].find('>') else {
+            break;
+        };
+        let tag_end = marker_idx + tag_end_rel;
+        let open_tag = &html[tag_start..=tag_end];
+        let href = extract_attr(open_tag, "href")
+            .map(|h| unwrap_ddg_url(&h))
+            .unwrap_or_default();
+
+        let Some(close_a_rel) = html[tag_end + 1..].find("</a>") else {
+            break;
+        };
+        let title = strip_html_tags(&html[tag_end + 1..tag_end + 1 + close_a_rel]);
+        let after_a = tag_end + 1 + close_a_rel + 4;
+
+        let lookahead_end = (after_a + 1800).min(html.len());
+        let mut snippet = String::new();
+        if let Some(s_rel) = html[after_a..lookahead_end].find("result-snippet") {
+            let s_idx = after_a + s_rel;
+            if let Some(s_gt) = html[s_idx..].find('>') {
+                let s_body_start = s_idx + s_gt + 1;
+                if let Some(s_close) = html[s_body_start..].find("</td>") {
+                    snippet = strip_html_tags(&html[s_body_start..s_body_start + s_close]);
+                }
+            }
+        }
+
+        if !title.is_empty() && !href.is_empty() {
+            results.push(json!({
+                "title": title,
+                "url": href,
+                "snippet": snippet,
+            }));
+        }
+        pos = after_a;
+    }
+    results
+}
+
+/// Runs a live web search via DuckDuckGo HTML (with DuckDuckGo Lite fallback).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_web_search(query: &str, max_results: usize) -> (Vec<J>, bool) {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+    let encoded = percent_encode(query);
+
+    let html_url = format!("https://html.duckduckgo.com/html/?q={encoded}");
+    let mut results = Vec::new();
+    let mut last_err: Option<String> = None;
+
+    match agent
+        .get(&html_url)
+        .header("User-Agent", ua)
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .call()
+    {
+        Ok(mut resp) => {
+            let status = resp.status().as_u16();
+            if let Ok(body) = resp.body_mut().with_config().limit(2 * 1024 * 1024).read_to_string() {
+                if status == 200 {
+                    results = parse_ddg_html_results(&body, max_results);
+                } else {
+                    last_err = Some(format!("DuckDuckGo HTML returned HTTP {status}"));
+                }
+            }
+        }
+        Err(e) => last_err = Some(format!("DuckDuckGo HTML error: {e}")),
+    }
+
+    if results.is_empty() {
+        let lite_url = format!("https://lite.duckduckgo.com/lite/?q={encoded}");
+        match agent
+            .get(&lite_url)
+            .header("User-Agent", ua)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .call()
+        {
+            Ok(mut resp) => {
+                let status = resp.status().as_u16();
+                if let Ok(body) = resp.body_mut().with_config().limit(2 * 1024 * 1024).read_to_string() {
+                    if status == 200 {
+                        results = parse_ddg_lite_results(&body, max_results);
+                    } else {
+                        last_err = Some(format!("DuckDuckGo Lite returned HTTP {status}"));
+                    }
+                }
+            }
+            Err(e) => last_err = Some(format!("DuckDuckGo Lite error: {e}")),
+        }
+    }
+
+    if results.is_empty() {
+        let msg = if let Some(err) = last_err {
+            format!("Web search for '{query}' returned no results ({err}).")
+        } else {
+            format!("No web search results found for '{query}'.")
+        };
+        return (vec![json!({ "type": "text", "text": msg })], false);
+    }
+
+    let payload = json!({
+        "query": query,
+        "count": results.len(),
+        "results": results,
+    });
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+    (vec![json!({ "type": "text", "text": text })], false)
+}
+
+/// Runs an arbitrary curl-like HTTP request on a background thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_http_request(
+    url: &str,
+    method: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+    strip_html: Option<bool>,
+    max_chars: usize,
+) -> (Vec<J>, bool) {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(25)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+
+    let mut req = ureq::http::Request::builder().method(method).uri(url);
+    let mut has_ua = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("user-agent") {
+            has_ua = true;
+        }
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if !has_ua {
+        req = req.header(
+            "User-Agent",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Rustudio/0.11.5",
+        );
+    }
+
+    let resp = match body {
+        Some(b) => match req.body(b.to_string()) {
+            Ok(r) => agent.run(r),
+            Err(e) => {
+                return (
+                    vec![json!({ "type": "text", "text": format!("HTTP request build failed: {e}") })],
+                    true,
+                );
+            }
+        },
+        None => match req.body(()) {
+            Ok(r) => agent.run(r),
+            Err(e) => {
+                return (
+                    vec![json!({ "type": "text", "text": format!("HTTP request build failed: {e}") })],
+                    true,
+                );
+            }
+        },
+    };
+
+    let mut resp = match resp {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                vec![json!({ "type": "text", "text": format!("HTTP request failed: {e}") })],
+                true,
+            );
+        }
+    };
+
+    let status = resp.status().as_u16();
+    let mut resp_headers = serde_json::Map::new();
+    let mut content_type = String::new();
+    for (k, v) in resp.headers() {
+        let ks = k.as_str().to_string();
+        let vs = String::from_utf8_lossy(v.as_bytes()).into_owned();
+        if ks.eq_ignore_ascii_case("content-type") {
+            content_type = vs.clone();
+        }
+        resp_headers.insert(ks, J::String(vs));
+    }
+
+    let raw_bytes = if method == "HEAD" {
+        Vec::new()
+    } else {
+        match resp
+            .body_mut()
+            .with_config()
+            .limit(4 * 1024 * 1024)
+            .read_to_vec()
+        {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    vec![json!({ "type": "text", "text": format!("HTTP {status} (body read error: {e})") })],
+                    true,
+                );
+            }
+        }
+    };
+
+    let total_bytes = raw_bytes.len();
+    let raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let is_html = content_type.to_ascii_lowercase().contains("text/html")
+        || raw_text.trim_start().starts_with("<!DOCTYPE html")
+        || raw_text.trim_start().starts_with("<html");
+    let should_strip = strip_html.unwrap_or(is_html);
+    let processed = if should_strip && is_html {
+        strip_html_tags(&raw_text)
+    } else {
+        raw_text
+    };
+
+    let total_chars = processed.chars().count();
+    let truncated = total_chars > max_chars;
+    let body_out: String = if truncated {
+        processed.chars().take(max_chars).collect()
+    } else {
+        processed
+    };
+
+    let payload = json!({
+        "url": url,
+        "method": method,
+        "status": status,
+        "content_type": content_type,
+        "headers": resp_headers,
+        "total_bytes": total_bytes,
+        "truncated": truncated,
+        "body": body_out,
+    });
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+    (vec![json!({ "type": "text", "text": text })], false)
 }
