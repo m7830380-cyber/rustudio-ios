@@ -921,6 +921,7 @@ pub fn build_byok_system_prompt(plan_mode: bool) -> String {
          {mode_guidance}\n\n\
          Guidelines:\n\
          - Always inspect the place before making assumptions about existing instances or scripts.\n\
+         - Every turn re-sends the whole conversation, so batch aggressively: in each turn, issue in parallel every independent read, search, or edit tool call you need next. In the shell, chain dependent steps with `&&` and independent checks with `;` rather than making separate tool calls.\n\
          - Prefer `multi_edit` for surgical edits to existing scripts, and `set_properties` / `create_instance` / `run_luau` for 3D scene edits.\n\
          - Use Luau best practices (strict types where helpful, `task.wait`/`task.spawn`, proper client/server separation, `ReplicatedStorage` RemoteEvents/RemoteFunctions).\n\
          - After making visual or gameplay changes, you can verify with `screenshot`, `play`, and `read_output`.\n\
@@ -967,6 +968,7 @@ fn prepare_request(
     system: &str,
     messages: &[ApiMessage],
     tools: &[ToolDefinition],
+    session_id: Option<&str>,
 ) -> Result<PreparedRequest, String> {
     let model = cfg.active_model().to_string();
     let effort = cfg.reasoning_effort;
@@ -980,7 +982,10 @@ fn prepare_request(
             let access_token = cfg
                 .effective_api_key_for_key(&key)
                 .ok_or("Not signed in to Antigravity. Sign in with Google OAuth in the Assistant panel.")?;
-            let inner = build_gemini_body(&model, system, messages, tools, effort);
+            let mut inner = build_gemini_body(&model, system, messages, tools, effort);
+            if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+                inner["sessionId"] = J::String(sid.to_string());
+            }
             let mut envelope = json!({
                 "model": model,
                 "request": inner,
@@ -1677,6 +1682,8 @@ fn build_gemini_body(
             || m_lc.contains("carbon")
             || m_lc.contains("hydrogen")
             || m_lc.contains("argon")
+            || m_lc.contains("placeholder")
+            || m_lc.contains("antigravity")
         {
             match effort {
                 ReasoningEffort::Off => json!({ "thinkingLevel": "MINIMAL" }),
@@ -2834,6 +2841,7 @@ pub fn stream_turn_native<F>(
     system: &str,
     messages: Vec<ApiMessage>,
     tools: &[ToolDefinition],
+    session_id: Option<&str>,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     mut on_event: F,
 ) -> Result<(), String>
@@ -2857,7 +2865,7 @@ where
         model_name,
         protocol,
         provider_label,
-    } = prepare_request(&working_cfg, system, &messages, tools)?;
+    } = prepare_request(&working_cfg, system, &messages, tools, session_id)?;
     // Release cloned message history immediately before network I/O & streaming.
     drop(messages);
 
@@ -2966,6 +2974,7 @@ pub async fn stream_turn_web<F>(
     system: &str,
     messages: &[ApiMessage],
     tools: &[ToolDefinition],
+    session_id: Option<&str>,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     mut on_event: F,
 ) -> Result<(), String>
@@ -2977,7 +2986,7 @@ where
     use wasm_bindgen::JsValue;
     use wasm_bindgen_futures::JsFuture;
 
-    let prep = prepare_request(cfg, system, messages, tools)?;
+    let prep = prepare_request(cfg, system, messages, tools, session_id)?;
     let win = web_sys::window().ok_or("No browser window")?;
     let fetch_fn = js_sys::Reflect::get(&win, &JsValue::from_str("fetch"))
         .map_err(|_| "window.fetch unavailable")?
@@ -5026,7 +5035,7 @@ mod tests {
             input_schema: json!({ "type": "object", "properties": {} }),
         }];
 
-        let prep = prepare_request(&cfg, "Be concise.", &msgs, &tools).unwrap();
+        let prep = prepare_request(&cfg, "Be concise.", &msgs, &tools, None).unwrap();
         assert_eq!(prep.url, "https://proxy.example.com/v1/responses");
         assert_eq!(prep.protocol, SseProtocol::OpenAiResponses);
         assert_eq!(prep.provider_label, "My Proxy");

@@ -53,9 +53,9 @@ pub(crate) const MAX_TOOL_RESULT_CHARS: usize = 32_000;
 #[cfg(not(target_os = "ios"))]
 pub(crate) const MAX_TOOL_RESULT_CHARS: usize = 64_000;
 #[cfg(target_os = "ios")]
-const MAX_API_TOOL_CONTEXT_CHARS: usize = 180_000;
+const MAX_API_TOOL_CONTEXT_CHARS: usize = 800_000;
 #[cfg(not(target_os = "ios"))]
-const MAX_API_TOOL_CONTEXT_CHARS: usize = 480_000;
+const MAX_API_TOOL_CONTEXT_CHARS: usize = 1_200_000;
 #[cfg(target_os = "ios")]
 const MAX_PERSISTED_ACTIVE_TOOL_CHARS: usize = 16_000;
 #[cfg(not(target_os = "ios"))]
@@ -622,6 +622,16 @@ struct WorkerHandle {
     rx: Receiver<WorkerEvt>,
 }
 
+/// Metadata tracked while a `/compact` summarization turn is streaming.
+#[derive(Clone, Debug)]
+struct CompactMeta {
+    focus: String,
+    started_at: Instant,
+    before_tokens: u64,
+    step_count: usize,
+    base_overhead: u64,
+}
+
 /// Active streaming state for one in-flight assistant turn.
 struct ActiveStream {
     request_id: String,
@@ -640,9 +650,9 @@ struct ActiveStream {
     turn_output_tokens: Option<u64>,
     turn_cache_read_tokens: Option<u64>,
     last_event: Instant,
-    /// When `Some(focus)`, this turn is a `/compact` summarization request.
+    /// When `Some`, this turn is a `/compact` summarization request.
     /// On completion, the thread history is replaced with the generated summary.
-    compact_focus: Option<String>,
+    compact: Option<CompactMeta>,
 }
 
 /// Scheduled automatic retry after a transient upstream error (e.g. `api_status_error`).
@@ -2156,27 +2166,61 @@ impl Editor {
         let now = now_ms();
         let request_id = format!("rs-compact-{now}");
         let message_id = format!("rs-compact-msg-{now}");
+        let mode = self.assistant.mode;
+        let has_roblox_session = self.game.account.active_id().is_some();
         let cfg = self.assistant.byok.clone();
-        let system = "You are summarizing a conversation history into a concise, accurate, self-contained continuation brief so the conversation can continue seamlessly after clearing older messages. Do NOT call any tools. Output only the structured summary text.".to_string();
+        // Reuse the EXACT same system prompt, tool definitions, and sessionId as
+        // normal turns so the entire conversation prefix hits the prompt cache
+        // (~90% cheaper and much faster than busting cache with a custom prompt).
+        let ext_mcp_tools = self
+            .assistant
+            .ext_mcp
+            .lock()
+            .map(|r| r.tool_definitions())
+            .unwrap_or_default();
+        let tool_defs = tools::byok_tool_definitions(
+            mode == AssistantMode::Plan,
+            has_roblox_session,
+            &ext_mcp_tools,
+        );
+        let system = byok::build_byok_system_prompt(mode == AssistantMode::Plan);
+
+        let snap = self.assistant_context_snapshot();
+        let before_tokens = snap.used_tokens;
+        let base_overhead = snap.system_and_tools_est;
+
         let focus_line = if focus.is_empty() {
             String::new()
         } else {
             format!("\n\nAdditional user focus instructions: {focus}")
         };
         let compact_prompt = format!(
-            "Summarize our entire conversation so far into a dense, self-contained continuation brief so we can continue seamlessly after clearing the old message history.\n\
+            "[SYSTEM: CONTEXT COMPACTION REQUEST]\n\
+             Summarize our entire conversation so far into a dense, self-contained continuation brief so we can continue seamlessly after clearing the old message history.\n\
              Include:\n\
              1. User's goals, preferences, and constraints\n\
              2. Key decisions, files/scripts/instances created or modified, and exact paths/identifiers\n\
              3. Important findings, tool outputs, errors & fixes\n\
              4. Current state and any open or next tasks\n\
-             Be concise, factual, and preserve exact technical details (paths, names, IDs, key snippets). Do NOT invoke any tools — reply with the summary text only.{focus_line}"
+             Be concise, factual, and preserve exact technical details (paths, names, IDs, key snippets). Do NOT call any tools — output only the summary text.{focus_line}"
         );
 
         let Some(thread) = self.assistant.active_thread_mut() else {
             return;
         };
         let thread_id = thread.id.clone();
+        let step_count: usize = thread
+            .messages
+            .iter()
+            .map(|m| {
+                let tc = m.tool_calls.len();
+                if tc > 0 {
+                    tc + usize::from(!m.text.trim().is_empty())
+                } else {
+                    1
+                }
+            })
+            .sum();
         let mut api_messages = thread.to_api_messages(false);
         if api_messages.last().is_some_and(|m| m.role == "user") {
             api_messages
@@ -2213,6 +2257,7 @@ impl Editor {
         thread.updated_ms = now;
         self.assistant.scroll_to_bottom = true;
 
+        let session_id = thread_id.clone();
         let (tx, rx) = mpsc::channel::<WorkerEvt>();
         let cancel = Arc::new(AtomicBool::new(false));
         self.assistant.byok_rx = Some(rx);
@@ -2233,10 +2278,15 @@ impl Editor {
             turn_output_tokens: None,
             turn_cache_read_tokens: None,
             last_event: Instant::now(),
-            compact_focus: Some(focus),
+            compact: Some(CompactMeta {
+                focus,
+                started_at: Instant::now(),
+                before_tokens,
+                step_count,
+                base_overhead,
+            }),
         });
 
-        let tool_defs: Vec<api::ToolDefinition> = Vec::new();
         let ctx_opt = self.assistant.egui_ctx.clone();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2250,6 +2300,7 @@ impl Editor {
                         &system,
                         api_messages,
                         &tool_defs,
+                        Some(session_id.as_str()),
                         &cancel,
                         |ev| {
                             let _ = tx.send(WorkerEvt::Stream {
@@ -2281,6 +2332,7 @@ impl Editor {
                     &system,
                     &api_messages,
                     &tool_defs,
+                    Some(session_id.as_str()),
                     &cancel,
                     |ev| {
                         let _ = tx.send(WorkerEvt::Stream {
@@ -2372,6 +2424,7 @@ impl Editor {
             });
             thread.updated_ms = now;
 
+            let session_id = thread_id.clone();
             let (tx, rx) = mpsc::channel::<WorkerEvt>();
             let cancel = Arc::new(AtomicBool::new(false));
             self.assistant.byok_rx = Some(rx);
@@ -2392,7 +2445,7 @@ impl Editor {
                 turn_output_tokens: None,
                 turn_cache_read_tokens: None,
                 last_event: Instant::now(),
-                compact_focus: None,
+                compact: None,
             });
 
             let ctx_opt = self.assistant.egui_ctx.clone();
@@ -2408,6 +2461,7 @@ impl Editor {
                             &system,
                             api_messages,
                             &tool_defs,
+                            Some(session_id.as_str()),
                             &cancel,
                             |ev| {
                                 let _ = tx.send(WorkerEvt::Stream {
@@ -2439,6 +2493,7 @@ impl Editor {
                         &system,
                         &api_messages,
                         &tool_defs,
+                        Some(session_id.as_str()),
                         &cancel,
                         |ev| {
                             let _ = tx.send(WorkerEvt::Stream {
@@ -2550,7 +2605,7 @@ impl Editor {
             turn_output_tokens: None,
             turn_cache_read_tokens: None,
             last_event: Instant::now(),
-            compact_focus: None,
+            compact: None,
         };
 
         let turn = WorkerCmd::SendTurn {
@@ -2599,7 +2654,7 @@ impl Editor {
                             s.msg_index,
                             s.first_message,
                             s.retry_attempt,
-                            s.compact_focus.is_some(),
+                            s.compact.is_some(),
                         )
                     });
                 if let Some((thread_id, msg_index, first_message, retry_attempt, is_compact)) =
@@ -3217,7 +3272,7 @@ impl Editor {
             let stop_reason = finished.as_ref().and_then(|s| s.stop_reason.clone());
             let retry_attempt = finished.as_ref().map_or(0, |s| s.retry_attempt);
             let first_message = finished.as_ref().is_some_and(|s| s.first_message);
-            let compact_focus = finished.as_ref().and_then(|s| s.compact_focus.clone());
+            let compact_meta = finished.as_ref().and_then(|s| s.compact.clone());
             if let Some(st) = &finished {
                 let turn_sum = st.turn_input_tokens.unwrap_or(0) + st.turn_output_tokens.unwrap_or(0);
                 if turn_sum > 0 {
@@ -3260,7 +3315,7 @@ impl Editor {
                     })
                     .unwrap_or((0, false));
 
-                let can_auto_retry = compact_focus.is_none()
+                let can_auto_retry = compact_meta.is_none()
                     && is_retryable_stream_error(&code, &message)
                     && retry_attempt < MAX_TRANSIENT_RETRIES
                     && !has_executed_tools
@@ -3300,7 +3355,7 @@ impl Editor {
                         cleanup_failed_assistant_turn(t, msg_index);
                     }
                 }
-            } else if let Some(focus) = compact_focus {
+            } else if let Some(meta) = compact_meta {
                 let mut compacted = false;
                 if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
                     let (summary, model_name) = t
@@ -3309,12 +3364,31 @@ impl Editor {
                         .map(|m| (m.text.trim().to_string(), m.model_name.clone()))
                         .unwrap_or_default();
                     if !summary.is_empty() {
-                        let old_count = t.messages.len().saturating_sub(1);
                         let now = now_ms();
-                        let user_cmd = if focus.is_empty() {
+                        let elapsed_secs = meta.started_at.elapsed().as_secs_f32();
+                        let elapsed_str = if elapsed_secs >= 10.0 {
+                            format!("{:.0}s", elapsed_secs)
+                        } else {
+                            format!("{:.1}s", elapsed_secs)
+                        };
+                        let summary_tokens = ((summary.len() as u64) + 3) / 4;
+                        let after_tokens = meta
+                            .base_overhead
+                            .saturating_add(summary_tokens)
+                            .saturating_add(64);
+                        let stats_line = format!(
+                            "{} {} summarized · context {} -> {} ({} summary) · took {}",
+                            meta.step_count,
+                            if meta.step_count == 1 { "step" } else { "steps" },
+                            format_compact_tokens(meta.before_tokens),
+                            format_compact_tokens(after_tokens),
+                            format_compact_tokens(summary_tokens),
+                            elapsed_str,
+                        );
+                        let user_cmd = if meta.focus.is_empty() {
                             "/compact".to_string()
                         } else {
-                            format!("/compact {focus}")
+                            format!("/compact {}", meta.focus)
                         };
                         t.messages = vec![
                             ChatMessage {
@@ -3327,7 +3401,7 @@ impl Editor {
                                 tool_calls: Vec::new(),
                                 model_name: None,
                                 context_note: Some(format!(
-                                    "[Compacted {old_count} earlier messages into the continuation summary below to free up context.]"
+                                    "[Compacted conversation: {stats_line}. Continue from the summary below.]"
                                 )),
                                 attachment_labels: Vec::new(),
                                 attachments: Vec::new(),
@@ -3336,7 +3410,7 @@ impl Editor {
                             ChatMessage {
                                 id: format!("a-compact-{now}"),
                                 role: "assistant".into(),
-                                text: format!("**Compacted {old_count} messages**\n\n{summary}"),
+                                text: format!("**{stats_line}**\n\n{summary}"),
                                 thinking: String::new(),
                                 thinking_signature: None,
                                 thinking_blocks: Vec::new(),
@@ -5775,6 +5849,18 @@ fn cap_tool_content_for_memory(content: Vec<J>, max_chars: usize) -> (Vec<J>, bo
         out.push(block);
     }
     (out, changed)
+}
+
+fn format_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{}k", (n + 500) / 1_000)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        format!("{n}")
+    }
 }
 
 fn compact_historical_tool_result(tc: &ToolCallRecord) -> J {
