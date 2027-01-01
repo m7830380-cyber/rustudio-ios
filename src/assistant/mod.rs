@@ -640,6 +640,9 @@ struct ActiveStream {
     turn_output_tokens: Option<u64>,
     turn_cache_read_tokens: Option<u64>,
     last_event: Instant,
+    /// When `Some(focus)`, this turn is a `/compact` summarization request.
+    /// On completion, the thread history is replaced with the generated summary.
+    compact_focus: Option<String>,
 }
 
 /// Scheduled automatic retry after a transient upstream error (e.g. `api_status_error`).
@@ -1950,6 +1953,12 @@ impl Editor {
         if text.is_empty() && has_attachments {
             text = "Please inspect the attached file(s).".into();
         }
+        let lower_cmd = text.to_ascii_lowercase();
+        if lower_cmd == "/compact" || lower_cmd.starts_with("/compact ") {
+            let focus = text["/compact".len()..].trim().to_string();
+            self.assistant_start_compact(focus);
+            return;
+        }
         if !self.assistant_check_ready_to_send() {
             return;
         }
@@ -2116,6 +2125,187 @@ impl Editor {
         self.assistant_dispatch_turn_with_retry(first_message, 0);
     }
 
+    /// Compacts the active thread by asking the current BYOK/Antigravity model to
+    /// summarize the conversation so far into a concise continuation brief, then
+    /// replacing the old messages with that summary to free up context tokens.
+    pub fn assistant_start_compact(&mut self, focus: String) {
+        if !self.assistant_check_ready_to_send() {
+            return;
+        }
+        if !self.assistant.byok.provider.is_byok() {
+            self.assistant.last_error = Some(
+                "/compact is only supported with Antigravity or BYOK providers.".into(),
+            );
+            return;
+        }
+        let has_messages = self
+            .assistant
+            .active_thread()
+            .is_some_and(|t| !t.messages.is_empty());
+        if !has_messages {
+            self.assistant.last_error =
+                Some("Nothing to compact — this conversation is empty.".into());
+            return;
+        }
+
+        self.assistant.cancel_active();
+        self.assistant.editing_message = None;
+        self.assistant.last_error = None;
+        self.assistant.pending_retry = None;
+
+        let now = now_ms();
+        let request_id = format!("rs-compact-{now}");
+        let message_id = format!("rs-compact-msg-{now}");
+        let cfg = self.assistant.byok.clone();
+        let system = "You are summarizing a conversation history into a concise, accurate, self-contained continuation brief so the conversation can continue seamlessly after clearing older messages. Do NOT call any tools. Output only the structured summary text.".to_string();
+        let focus_line = if focus.is_empty() {
+            String::new()
+        } else {
+            format!("\n\nAdditional user focus instructions: {focus}")
+        };
+        let compact_prompt = format!(
+            "Summarize our entire conversation so far into a dense, self-contained continuation brief so we can continue seamlessly after clearing the old message history.\n\
+             Include:\n\
+             1. User's goals, preferences, and constraints\n\
+             2. Key decisions, files/scripts/instances created or modified, and exact paths/identifiers\n\
+             3. Important findings, tool outputs, errors & fixes\n\
+             4. Current state and any open or next tasks\n\
+             Be concise, factual, and preserve exact technical details (paths, names, IDs, key snippets). Do NOT invoke any tools — reply with the summary text only.{focus_line}"
+        );
+
+        let Some(thread) = self.assistant.active_thread_mut() else {
+            return;
+        };
+        let thread_id = thread.id.clone();
+        let mut api_messages = thread.to_api_messages(false);
+        if api_messages.last().is_some_and(|m| m.role == "user") {
+            api_messages
+                .last_mut()
+                .unwrap()
+                .content
+                .push(ContentBlock::Text {
+                    text: compact_prompt,
+                });
+        } else {
+            api_messages.push(ApiMessage {
+                role: "user".into(),
+                content: vec![ContentBlock::Text {
+                    text: compact_prompt,
+                }],
+            });
+        }
+
+        let msg_index = thread.messages.len();
+        thread.messages.push(ChatMessage {
+            id: message_id,
+            role: "assistant".into(),
+            text: String::new(),
+            thinking: String::new(),
+            thinking_signature: None,
+            thinking_blocks: Vec::new(),
+            tool_calls: Vec::new(),
+            model_name: Some(cfg.active_model().to_string()),
+            context_note: None,
+            attachment_labels: Vec::new(),
+            attachments: Vec::new(),
+            thinking_expanded: false,
+        });
+        thread.updated_ms = now;
+        self.assistant.scroll_to_bottom = true;
+
+        let (tx, rx) = mpsc::channel::<WorkerEvt>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.assistant.byok_rx = Some(rx);
+        self.assistant.byok_cancel = Some(cancel.clone());
+        self.assistant.stream = Some(ActiveStream {
+            request_id: request_id.clone(),
+            pending_photo_turn: None,
+            thread_id,
+            msg_index,
+            first_message: false,
+            retry_attempt: 0,
+            cur_block_kind: HashMap::new(),
+            cur_thinking_idx: HashMap::new(),
+            cur_tool_idx: HashMap::new(),
+            cur_tool_json: HashMap::new(),
+            stop_reason: None,
+            turn_input_tokens: None,
+            turn_output_tokens: None,
+            turn_cache_read_tokens: None,
+            last_event: Instant::now(),
+            compact_focus: Some(focus),
+        });
+
+        let tool_defs: Vec<api::ToolDefinition> = Vec::new();
+        let ctx_opt = self.assistant.egui_ctx.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = std::thread::Builder::new()
+                .name("rustudio-assistant-compact".into())
+                .stack_size(ASSISTANT_WORKER_STACK_BYTES)
+                .spawn(move || {
+                    let req_id_ev = request_id.clone();
+                    let res = byok::stream_turn_native(
+                        &cfg,
+                        &system,
+                        api_messages,
+                        &tool_defs,
+                        &cancel,
+                        |ev| {
+                            let _ = tx.send(WorkerEvt::Stream {
+                                request_id: req_id_ev.clone(),
+                                event: ev,
+                            });
+                            if let Some(c) = &ctx_opt {
+                                c.request_repaint();
+                            }
+                        },
+                    );
+                    if let Err(err) = res {
+                        let _ = tx.send(WorkerEvt::TurnSendError {
+                            request_id,
+                            message: err,
+                        });
+                        if let Some(c) = &ctx_opt {
+                            c.request_repaint();
+                        }
+                    }
+                });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            wasm_bindgen_futures::spawn_local(async move {
+                let req_id_ev = request_id.clone();
+                let res = byok::stream_turn_web(
+                    &cfg,
+                    &system,
+                    &api_messages,
+                    &tool_defs,
+                    &cancel,
+                    |ev| {
+                        let _ = tx.send(WorkerEvt::Stream {
+                            request_id: req_id_ev.clone(),
+                            event: ev,
+                        });
+                        if let Some(c) = &ctx_opt {
+                            c.request_repaint();
+                        }
+                    },
+                )
+                .await;
+                if let Err(err) = res {
+                    let _ = tx.send(WorkerEvt::TurnSendError {
+                        request_id,
+                        message: err,
+                    });
+                    if let Some(c) = &ctx_opt {
+                        c.request_repaint();
+                    }
+                }
+            });
+        }
+    }
+
     fn assistant_dispatch_turn_with_retry(&mut self, first_message: bool, retry_attempt: u8) {
         let is_byok = self.assistant.byok.provider.is_byok();
         let now = now_ms();
@@ -2202,6 +2392,7 @@ impl Editor {
                 turn_output_tokens: None,
                 turn_cache_read_tokens: None,
                 last_event: Instant::now(),
+                compact_focus: None,
             });
 
             let ctx_opt = self.assistant.egui_ctx.clone();
@@ -2359,6 +2550,7 @@ impl Editor {
             turn_output_tokens: None,
             turn_cache_read_tokens: None,
             last_event: Instant::now(),
+            compact_focus: None,
         };
 
         let turn = WorkerCmd::SendTurn {
@@ -2401,8 +2593,18 @@ impl Editor {
                     .stream
                     .as_ref()
                     .filter(|s| s.request_id == request_id)
-                    .map(|s| (s.thread_id.clone(), s.msg_index, s.first_message, s.retry_attempt));
-                if let Some((thread_id, msg_index, first_message, retry_attempt)) = stream_loc {
+                    .map(|s| {
+                        (
+                            s.thread_id.clone(),
+                            s.msg_index,
+                            s.first_message,
+                            s.retry_attempt,
+                            s.compact_focus.is_some(),
+                        )
+                    });
+                if let Some((thread_id, msg_index, first_message, retry_attempt, is_compact)) =
+                    stream_loc
+                {
                     self.assistant.stream = None;
                     log::warn!(
                         target: "rustudio::assistant",
@@ -2413,7 +2615,8 @@ impl Editor {
                     if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
                         cleanup_failed_assistant_turn(t, msg_index);
                     }
-                    let can_auto_retry = is_retryable_turn_send_error(&message)
+                    let can_auto_retry = !is_compact
+                        && is_retryable_turn_send_error(&message)
                         && retry_attempt < MAX_TRANSIENT_RETRIES
                         && self.assistant.active_thread_id == thread_id;
                     if can_auto_retry {
@@ -3014,6 +3217,7 @@ impl Editor {
             let stop_reason = finished.as_ref().and_then(|s| s.stop_reason.clone());
             let retry_attempt = finished.as_ref().map_or(0, |s| s.retry_attempt);
             let first_message = finished.as_ref().is_some_and(|s| s.first_message);
+            let compact_focus = finished.as_ref().and_then(|s| s.compact_focus.clone());
             if let Some(st) = &finished {
                 let turn_sum = st.turn_input_tokens.unwrap_or(0) + st.turn_output_tokens.unwrap_or(0);
                 if turn_sum > 0 {
@@ -3056,7 +3260,8 @@ impl Editor {
                     })
                     .unwrap_or((0, false));
 
-                let can_auto_retry = is_retryable_stream_error(&code, &message)
+                let can_auto_retry = compact_focus.is_none()
+                    && is_retryable_stream_error(&code, &message)
                     && retry_attempt < MAX_TRANSIENT_RETRIES
                     && !has_executed_tools
                     && partial_text_len < AUTO_RETRY_MAX_PARTIAL_TEXT
@@ -3094,6 +3299,75 @@ impl Editor {
                     if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
                         cleanup_failed_assistant_turn(t, msg_index);
                     }
+                }
+            } else if let Some(focus) = compact_focus {
+                let mut compacted = false;
+                if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
+                    let (summary, model_name) = t
+                        .messages
+                        .get(msg_index)
+                        .map(|m| (m.text.trim().to_string(), m.model_name.clone()))
+                        .unwrap_or_default();
+                    if !summary.is_empty() {
+                        let old_count = t.messages.len().saturating_sub(1);
+                        let now = now_ms();
+                        let user_cmd = if focus.is_empty() {
+                            "/compact".to_string()
+                        } else {
+                            format!("/compact {focus}")
+                        };
+                        t.messages = vec![
+                            ChatMessage {
+                                id: format!("u-compact-{now}"),
+                                role: "user".into(),
+                                text: user_cmd,
+                                thinking: String::new(),
+                                thinking_signature: None,
+                                thinking_blocks: Vec::new(),
+                                tool_calls: Vec::new(),
+                                model_name: None,
+                                context_note: Some(format!(
+                                    "[Compacted {old_count} earlier messages into the continuation summary below to free up context.]"
+                                )),
+                                attachment_labels: Vec::new(),
+                                attachments: Vec::new(),
+                                thinking_expanded: false,
+                            },
+                            ChatMessage {
+                                id: format!("a-compact-{now}"),
+                                role: "assistant".into(),
+                                text: format!("**Compacted {old_count} messages**\n\n{summary}"),
+                                thinking: String::new(),
+                                thinking_signature: None,
+                                thinking_blocks: Vec::new(),
+                                tool_calls: Vec::new(),
+                                model_name,
+                                context_note: None,
+                                attachment_labels: Vec::new(),
+                                attachments: Vec::new(),
+                                thinking_expanded: false,
+                            },
+                        ];
+                        t.usage.last_input_tokens = None;
+                        t.usage.last_output_tokens = None;
+                        t.usage.last_cache_read_tokens = None;
+                        t.usage.last_usage_msg_count = 0;
+                        t.updated_ms = now;
+                        compacted = true;
+                    } else {
+                        cleanup_failed_assistant_turn(t, msg_index);
+                    }
+                }
+                if compacted {
+                    self.assistant.scroll_to_bottom = true;
+                } else {
+                    self.assistant.last_error = Some(
+                        "Compaction returned an empty summary; conversation was left unchanged."
+                            .into(),
+                    );
+                }
+                if self.assistant.byok.provider.is_antigravity() {
+                    self.assistant.refresh_antigravity_quota(true);
                 }
             } else {
                 let has_tools = self

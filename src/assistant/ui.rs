@@ -3576,6 +3576,9 @@ impl Editor {
                                     if menu_row_btn(ui, W, "terminal", "Check console output", false) {
                                         *send_prompt = Some("Check the console output for errors or warnings and explain how to fix them.".into());
                                     }
+                                    if menu_row_btn(ui, W, "sparkles", "Compact conversation (/compact)", false) {
+                                        *send_prompt = Some("/compact".into());
+                                    }
                                     ui.separator();
                                     for cmd in super::gen_tools::SLASH_COMMANDS {
                                         if menu_row_btn(ui, W, cmd.icon, cmd.command, false) {

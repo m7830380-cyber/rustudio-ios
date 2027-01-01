@@ -246,6 +246,13 @@ pub struct SlashCommand {
 
 pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
+        command: "/compact",
+        tool_name: "compact",
+        description: "Summarize this conversation into a compact context to free up tokens",
+        placeholder: "[optional focus instructions]",
+        icon: "sparkles",
+    },
+    SlashCommand {
         command: "/generate_procedural_model",
         tool_name: "generate_procedural_model",
         description: "Generate a parametric procedural 3D model (ProceduralModel)",
@@ -297,6 +304,9 @@ pub fn matching_slash_commands(input: &str) -> Vec<&'static SlashCommand> {
 pub fn slash_command_context_hint(user_text: &str) -> Option<String> {
     let trimmed = user_text.trim();
     for cmd in SLASH_COMMANDS {
+        if cmd.command == "/compact" {
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix(cmd.command) {
             if rest.is_empty() || rest.starts_with(char::is_whitespace) {
                 let prompt = rest.trim();
@@ -2134,7 +2144,7 @@ return tower
     #[test]
     fn slash_command_matching_and_hints() {
         let all = matching_slash_commands("/");
-        assert_eq!(all.len(), 4);
+        assert_eq!(all.len(), 5);
         let mesh = matching_slash_commands("/generate_m");
         assert_eq!(mesh.len(), 2); // generate_mesh, generate_material
         assert!(matching_slash_commands("/generate_mesh a sword").is_empty());
