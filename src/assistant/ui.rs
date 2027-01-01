@@ -998,14 +998,8 @@ impl Editor {
         let has_footer_caption =
             !hide_footer_caption && self.assistant_footer_caption().is_some();
         let caption_h = if has_footer_caption { 22.0 } else { 0.0 };
-        let slash_count = super::gen_tools::matching_slash_commands(&self.assistant.input).len();
-        let slash_tray_h = if slash_count > 0 {
-            16.0 + (slash_count as f32) * 38.0
-        } else {
-            0.0
-        };
         let non_input_footer_h =
-            item_spacing_y + outer_pad_h + card_chrome_h + caption_h + slash_tray_h;
+            item_spacing_y + outer_pad_h + card_chrome_h + caption_h;
         let avail_h = ui.available_height();
         let max_input_h = ((max_lines as f32) * row_h)
             .min((avail_h - non_input_footer_h).max(row_h));
@@ -1197,6 +1191,77 @@ impl Editor {
                                                         .color(text_muted()),
                                                 );
                                             });
+                                            if !is_last {
+                                                ui.add_space(12.0);
+                                            }
+                                        }
+                                        TranscriptSegment::Compacting => {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new("Compacting conversation…")
+                                                        .size(12.5)
+                                                        .color(text_muted()),
+                                                );
+                                            });
+                                            if !is_last {
+                                                ui.add_space(12.0);
+                                            }
+                                        }
+                                        TranscriptSegment::CompactBanner { msg_idx } => {
+                                            let msg = &mut thread.messages[*msg_idx];
+                                            let banner_resp = Frame::new()
+                                                .fill(code_bg())
+                                                .corner_radius(CornerRadius::same(8))
+                                                .stroke(Stroke::new(1.0, border_subtle()))
+                                                .inner_margin(Margin::symmetric(10, 7))
+                                                .show(ui, |ui| {
+                                                    ui.set_width((content_w - 22.0).max(80.0));
+                                                    let hdr_resp = ui
+                                                        .horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                                            let (ir, _) = ui.allocate_exact_size(
+                                                                Vec2::splat(13.0),
+                                                                Sense::hover(),
+                                                            );
+                                                            ti::paint(
+                                                                ui.painter(),
+                                                                ir,
+                                                                "sparkles",
+                                                                theme::select(),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(&msg.text)
+                                                                    .size(11.5)
+                                                                    .color(text_muted()),
+                                                            );
+                                                        })
+                                                        .response
+                                                        .interact(Sense::click());
+                                                    if hdr_resp.clicked() {
+                                                        msg.thinking_expanded =
+                                                            !msg.thinking_expanded;
+                                                    }
+                                                    if msg.thinking_expanded {
+                                                        if let Some(raw) = msg.context_note.as_deref()
+                                                        {
+                                                            let body = raw
+                                                                .trim()
+                                                                .strip_prefix("<CONTEXT_SUMMARY>")
+                                                                .unwrap_or(raw)
+                                                                .trim()
+                                                                .strip_suffix("</CONTEXT_SUMMARY>")
+                                                                .unwrap_or(raw)
+                                                                .trim();
+                                                            ui.add_space(6.0);
+                                                            ui.separator();
+                                                            ui.add_space(4.0);
+                                                            render_markdown(ui, body);
+                                                        }
+                                                    }
+                                                });
+                                            let _ = banner_resp;
                                             if !is_last {
                                                 ui.add_space(12.0);
                                             }
@@ -3348,7 +3413,8 @@ impl Editor {
                             ui.add_space(4.0);
                         }
 
-                        // Slash-command autocomplete tray when typing `/generate_...`
+                        // Slash-command keyboard navigation (popup renders as a floating
+                        // overlay above `card_rect` below so it never shifts layout).
                         let slash_matches = super::gen_tools::matching_slash_commands(&self.assistant.input);
                         let mut slash_picked: Option<&'static str> = None;
                         if !slash_matches.is_empty() {
@@ -3375,66 +3441,6 @@ impl Editor {
                                     }
                                 });
                             }
-                            Frame::new()
-                                .fill(code_bg())
-                                .corner_radius(CornerRadius::same(8))
-                                .stroke(Stroke::new(1.0, border_subtle()))
-                                .inner_margin(Margin::symmetric(6, 5))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width().max(80.0));
-                                    for (idx, cmd) in slash_matches.iter().enumerate() {
-                                        let is_sel = idx == self.assistant.slash_sel;
-                                        let row_h = 36.0;
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            Vec2::new(ui.available_width(), row_h),
-                                            Sense::click(),
-                                        );
-                                        if is_sel || resp.hovered() {
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                CornerRadius::same(6),
-                                                if is_sel { pill_hover() } else { pill_bg() },
-                                            );
-                                        }
-                                        let row_painter = ui.painter().with_clip_rect(
-                                            rect.shrink2(Vec2::new(4.0, 0.0)),
-                                        );
-                                        let icon_r = Rect::from_center_size(
-                                            Pos2::new(rect.min.x + 14.0, rect.min.y + 11.5),
-                                            Vec2::splat(12.5),
-                                        );
-                                        ti::paint(
-                                            &row_painter,
-                                            icon_r,
-                                            cmd.icon,
-                                            if is_sel { theme::select() } else { text_muted() },
-                                        );
-                                        let cmd_galley = row_painter.layout_no_wrap(
-                                            cmd.command.to_string(),
-                                            FontId::monospace(11.5),
-                                            text_bright(),
-                                        );
-                                        row_painter.galley(
-                                            Pos2::new(rect.min.x + 26.0, rect.min.y + 4.0),
-                                            cmd_galley,
-                                            text_bright(),
-                                        );
-                                        let desc_galley = row_painter.layout_no_wrap(
-                                            cmd.description.to_string(),
-                                            FontId::proportional(10.5),
-                                            text_muted(),
-                                        );
-                                        row_painter.galley(
-                                            Pos2::new(rect.min.x + 26.0, rect.min.y + 19.5),
-                                            desc_galley,
-                                            text_muted(),
-                                        );
-                                        if resp.clicked() {
-                                            slash_picked = Some(cmd.command);
-                                        }
-                                    }
-                                });
-                            ui.add_space(4.0);
                         }
                         if let Some(cmd) = slash_picked {
                             self.assistant.input = format!("{cmd} ");
@@ -4386,10 +4392,119 @@ impl Editor {
                 }
             });
 
+        // Floating slash-command autocomplete popup anchored above `card_rect`
+        // so typing `/` never alters composer height, transcript height, or keyboard focus.
+        let slash_matches_post = super::gen_tools::matching_slash_commands(&self.assistant.input);
+        if !slash_matches_post.is_empty() && card_rect.is_positive() && card_rect.width() >= 80.0 {
+            let row_h = 34.0;
+            let item_sp = 2.0;
+            let content_h = (slash_matches_post.len() as f32) * row_h
+                + (slash_matches_post.len().saturating_sub(1) as f32) * item_sp
+                + 12.0;
+            let top_limit = ui.ctx().content_rect().min.y + 8.0;
+            let avail_above = (card_rect.min.y - 6.0 - top_limit).max(46.0);
+            let popup_h = content_h.min(avail_above).min(210.0);
+            let popup_pos = Pos2::new(
+                card_rect.min.x,
+                (card_rect.min.y - popup_h - 4.0).max(top_limit),
+            );
+            let popup_w = card_rect.width();
+            let mut clicked_cmd: Option<&'static str> = None;
+
+            egui::Area::new(egui::Id::new("assistant_slash_popup"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(popup_pos)
+                .interactable(true)
+                .show(ui.ctx(), |ui| {
+                    Frame::new()
+                        .fill(code_bg())
+                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::new(1.0, border_subtle()))
+                        .shadow(egui::Shadow {
+                            offset: [0, -2],
+                            blur: 10,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 95),
+                        })
+                        .inner_margin(Margin::symmetric(6, 5))
+                        .show(ui, |ui| {
+                            ui.set_width((popup_w - 14.0).max(80.0));
+                            ui.spacing_mut().item_spacing.y = item_sp;
+                            egui::ScrollArea::vertical()
+                                .id_salt("assistant_slash_scroll")
+                                .max_height((popup_h - 12.0).max(36.0))
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for (idx, cmd) in slash_matches_post.iter().enumerate() {
+                                        let is_sel = idx == self.assistant.slash_sel;
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(ui.available_width(), row_h),
+                                            Sense::click(),
+                                        );
+                                        if is_sel || resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(6),
+                                                if is_sel { pill_hover() } else { pill_bg() },
+                                            );
+                                        }
+                                        let row_painter = ui.painter().with_clip_rect(
+                                            rect.shrink2(Vec2::new(4.0, 0.0)),
+                                        );
+                                        let icon_r = Rect::from_center_size(
+                                            Pos2::new(rect.min.x + 14.0, rect.min.y + 11.0),
+                                            Vec2::splat(12.5),
+                                        );
+                                        ti::paint(
+                                            &row_painter,
+                                            icon_r,
+                                            cmd.icon,
+                                            if is_sel { theme::select() } else { text_muted() },
+                                        );
+                                        let cmd_galley = row_painter.layout_no_wrap(
+                                            cmd.command.to_string(),
+                                            FontId::monospace(11.5),
+                                            text_bright(),
+                                        );
+                                        row_painter.galley(
+                                            Pos2::new(rect.min.x + 26.0, rect.min.y + 3.5),
+                                            cmd_galley,
+                                            text_bright(),
+                                        );
+                                        let desc_galley = row_painter.layout_no_wrap(
+                                            cmd.description.to_string(),
+                                            FontId::proportional(10.5),
+                                            text_muted(),
+                                        );
+                                        row_painter.galley(
+                                            Pos2::new(rect.min.x + 26.0, rect.min.y + 18.5),
+                                            desc_galley,
+                                            text_muted(),
+                                        );
+                                        if resp.clicked() {
+                                            clicked_cmd = Some(cmd.command);
+                                        }
+                                    }
+                                });
+                        });
+                });
+
+            if let Some(cmd) = clicked_cmd {
+                self.assistant.input = format!("{cmd} ");
+                self.assistant.slash_sel = 0;
+                ui.memory_mut(|m| m.request_focus(egui::Id::new(ASSISTANT_INPUT_ID)));
+            }
+        }
+
         // Floating strip directly above the composer card (selection chip on the left,
         // context ring on the right). Drawn as a zero-layout-impact overlay so neither
         // selecting objects nor the context ring ever shifts the composer or transcript.
-        if !compact_ime && show_floating_strip && card_rect.is_positive() && card_rect.width() >= 60.0 {
+        if !compact_ime
+            && show_floating_strip
+            && slash_matches_post.is_empty()
+            && card_rect.is_positive()
+            && card_rect.width() >= 60.0
+        {
             let strip_h = 26.0;
             let strip_rect = Rect::from_min_max(
                 Pos2::new(card_rect.min.x, card_rect.min.y - strip_h - 4.0),
@@ -4769,6 +4884,10 @@ enum TranscriptSegment {
         msg_idx: usize,
     },
     AssistantWaiting,
+    Compacting,
+    CompactBanner {
+        msg_idx: usize,
+    },
     ActivityGroup {
         key: String,
         steps: Vec<ActivityStep>,
@@ -4795,6 +4914,14 @@ fn build_transcript_segments(
     };
 
     for (mi, msg) in messages.iter().enumerate() {
+        if msg.id.starts_with("compact-") {
+            segs.push(TranscriptSegment::CompactBanner { msg_idx: mi });
+            continue;
+        }
+        if msg.id.starts_with("rs-compact-msg-") && streaming_msg_idx == Some(mi) {
+            segs.push(TranscriptSegment::Compacting);
+            continue;
+        }
         if msg.role == "user" {
             segs.push(TranscriptSegment::User { msg_idx: mi });
             continue;

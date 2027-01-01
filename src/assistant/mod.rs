@@ -347,10 +347,18 @@ impl Thread {
         let mut out: Vec<ApiMessage> = Vec::new();
         for (mi, msg) in self.messages.iter().enumerate() {
             if msg.role == "user" {
-                let mut text = msg.text.clone();
+                let mut text = if msg.id.starts_with("compact-") {
+                    String::new()
+                } else {
+                    msg.text.clone()
+                };
                 if let Some(ctx) = &msg.context_note {
                     if !ctx.is_empty() {
-                        text = format!("{ctx}\n\n{text}");
+                        if text.is_empty() {
+                            text = ctx.clone();
+                        } else {
+                            text = format!("{ctx}\n\n{text}");
+                        }
                     }
                 }
                 let mut blocks: Vec<ContentBlock> = Vec::new();
@@ -625,7 +633,6 @@ struct WorkerHandle {
 /// Metadata tracked while a `/compact` summarization turn is streaming.
 #[derive(Clone, Debug)]
 struct CompactMeta {
-    focus: String,
     started_at: Instant,
     before_tokens: u64,
     step_count: usize,
@@ -2195,14 +2202,15 @@ impl Editor {
             format!("\n\nAdditional user focus instructions: {focus}")
         };
         let compact_prompt = format!(
-            "[SYSTEM: CONTEXT COMPACTION REQUEST]\n\
-             Summarize our entire conversation so far into a dense, self-contained continuation brief so we can continue seamlessly after clearing the old message history.\n\
-             Include:\n\
-             1. User's goals, preferences, and constraints\n\
-             2. Key decisions, files/scripts/instances created or modified, and exact paths/identifiers\n\
-             3. Important findings, tool outputs, errors & fixes\n\
-             4. Current state and any open or next tasks\n\
-             Be concise, factual, and preserve exact technical details (paths, names, IDs, key snippets). Do NOT call any tools — output only the summary text.{focus_line}"
+            "[SYSTEM: CONTEXT COMPACTION]\n\
+             Compress our conversation history into a concise, factual internal context summary so we can continue seamlessly after compacting the thread.\n\
+             Organize it under these short sections:\n\
+             1. Task Overview (goals, scope, constraints)\n\
+             2. Progress (completed work, files/scripts/instances created or modified with exact paths/identifiers)\n\
+             3. Key Findings & Decisions\n\
+             4. Errors & Fixes\n\
+             5. Active Context & Next Steps\n\
+             Preserve exact paths, symbols, IDs, and technical details. Do NOT call any tools and do NOT address the user — output only the raw summary.{focus_line}"
         );
 
         let Some(thread) = self.assistant.active_thread_mut() else {
@@ -2279,7 +2287,6 @@ impl Editor {
             turn_cache_read_tokens: None,
             last_event: Instant::now(),
             compact: Some(CompactMeta {
-                focus,
                 started_at: Instant::now(),
                 before_tokens,
                 step_count,
@@ -3385,43 +3392,23 @@ impl Editor {
                             format_compact_tokens(summary_tokens),
                             elapsed_str,
                         );
-                        let user_cmd = if meta.focus.is_empty() {
-                            "/compact".to_string()
-                        } else {
-                            format!("/compact {}", meta.focus)
-                        };
-                        t.messages = vec![
-                            ChatMessage {
-                                id: format!("u-compact-{now}"),
-                                role: "user".into(),
-                                text: user_cmd,
-                                thinking: String::new(),
-                                thinking_signature: None,
-                                thinking_blocks: Vec::new(),
-                                tool_calls: Vec::new(),
-                                model_name: None,
-                                context_note: Some(format!(
-                                    "[Compacted conversation: {stats_line}. Continue from the summary below.]"
-                                )),
-                                attachment_labels: Vec::new(),
-                                attachments: Vec::new(),
-                                thinking_expanded: false,
-                            },
-                            ChatMessage {
-                                id: format!("a-compact-{now}"),
-                                role: "assistant".into(),
-                                text: format!("**{stats_line}**\n\n{summary}"),
-                                thinking: String::new(),
-                                thinking_signature: None,
-                                thinking_blocks: Vec::new(),
-                                tool_calls: Vec::new(),
-                                model_name,
-                                context_note: None,
-                                attachment_labels: Vec::new(),
-                                attachments: Vec::new(),
-                                thinking_expanded: false,
-                            },
-                        ];
+                        let context_block = format!(
+                            "<CONTEXT_SUMMARY>\nThe following is a summary of the conversation history that has been compacted to fit within the context window:\n\n{summary}\n</CONTEXT_SUMMARY>"
+                        );
+                        t.messages = vec![ChatMessage {
+                            id: format!("compact-{now}"),
+                            role: "user".into(),
+                            text: stats_line,
+                            thinking: String::new(),
+                            thinking_signature: None,
+                            thinking_blocks: Vec::new(),
+                            tool_calls: Vec::new(),
+                            model_name,
+                            context_note: Some(context_block),
+                            attachment_labels: Vec::new(),
+                            attachments: Vec::new(),
+                            thinking_expanded: false,
+                        }];
                         t.usage.last_input_tokens = None;
                         t.usage.last_output_tokens = None;
                         t.usage.last_cache_read_tokens = None;
